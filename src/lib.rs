@@ -63,7 +63,9 @@ pub use h3_server::H3OriginRequest;
 
 pub use stream::RelayStream;
 pub use stun::{DEFAULT_STUN_PROBE_MIN_INTERVAL, UdpRecoverySignal};
-pub use tls::{TlsIdentity, TrustRoots, parse_spki_sha256_hex, spki_sha256};
+pub use tls::{
+    HandshakeAlert, HandshakeVerdict, TlsIdentity, TrustRoots, parse_spki_sha256_hex, spki_sha256,
+};
 pub use wire::{
     Admission, AdmissionNotice, AdmissionPath, AdmissionRegistration, AdmissionSubject,
     AdmittedNotice, AttemptAuthorization, AuthContext, AuthMethod, CallerIdentity, CancelledNotice,

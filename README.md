@@ -84,9 +84,15 @@ native QUIC / HTTP/3 devices relay (`devices.<base>`, specified in
     strictly to `SessionMode::PeerE2e`.
   * `DeviceConfig::handshake_verifier` is an optional check inside every peer E2E inner TLS
     handshake, on both the caller and the origin side, after the peer's key has matched the
-    broker's pin. It is shown the peer's leaf certificate, the admission and service, and on
-    the origin the caller's `AuthContext`; returning `false` fails the handshake (the dial
-    errors, the origin surfaces no session). It runs on the driver thread and must not block.
+    broker's pin. It is shown the peer's leaf certificate, any certificates the peer sent after
+    it (to verify an issuing authority), the admission and service, the path and remote address,
+    and on the origin the caller's `AuthContext`. It returns a `HandshakeVerdict`: `Accept`,
+    `Reject(HandshakeAlert)` to fail the handshake and send the peer that TLS alert (the peer's
+    dial returns `Error::HandshakeRejected { by_peer: true, alert }`), or `Ignore` to fail it
+    and send nothing more, so the peer only times out. A dial this endpoint's verifier refused
+    returns `Error::HandshakeRejected { by_peer: false, .. }` and is not retried over the relay;
+    an origin surfaces no session. Nothing is added after the handshake: report other errors
+    over your own control channel. It runs on the driver thread and must not block.
   * `DeviceEndpoint::accept_notice_timeout(timeout)` surfaces ordered
     `AdmissionNotice::{InviteRedeemed, OAuthAuthorized, Admitted, Cancelled, Unknown}` notices.
     `InviteRedeemed` carries the service, the grant request ID and `invite`, the same object

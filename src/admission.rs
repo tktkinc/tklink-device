@@ -13,15 +13,15 @@ use crate::{
     carrier::{
         Carrier, CarrierConfig, CarrierLane, ControlTransport, TransportPreference, TransportStats,
     },
-    error::classify_quic_close,
     error::{Error, Result},
+    error::{classify_handshake_close, classify_quic_close},
     h3_server::{H3OriginRequest, H3OriginStreamInner},
     stream::{CmdQueue, RelayStream, StreamInner, lock_recover, wait_recover},
     stun::{BrokerStunProber, UdpRecoverySignal},
     tls::{
-        AdmissionProbe, PeerCertCheck, TlsIdentity, TrustRoots, build_admission_client_quic_config,
-        build_admission_server_quic_config, build_client_quic_config, constant_time_eq_32,
-        random_bytes, spki_sha256,
+        AdmissionProbe, HandshakeVerdict, PeerCertCheck, TlsIdentity, TrustRoots,
+        build_admission_client_quic_config, build_admission_server_quic_config,
+        build_client_quic_config, constant_time_eq_32, random_bytes, spki_sha256,
     },
     wire::{
         self, Admission, AdmissionNotice, AdmissionPath, AdmissionRegistration, AdmissionSubject,
@@ -39,7 +39,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -181,21 +181,44 @@ pub struct HandshakePeer<'a> {
     pub admission_id: &'a str,
     /// Target service UUID.
     pub service_id: &'a str,
+    /// Whether this handshake runs directly between the devices or through the relay.
+    pub path: AdmissionPath,
+    /// Where this handshake's packets go to and come from. On the direct path that is the
+    /// peer's own address; on the relay path it is the relay, not the peer.
+    pub remote_addr: SocketAddr,
     /// The peer's leaf certificate. Its key already matched the pin from the broker; nothing
     /// else in it has been checked by anyone.
     pub cert_der: &'a [u8],
+    /// The certificates the peer sent after its leaf, in the order sent (normally its
+    /// intermediates). Unverified: use them to build a path to an authority you trust.
+    pub chain_der: &'a [Vec<u8>],
     /// Broker-verified authentication context of the caller (origin side only).
     pub auth_context: Option<&'a AuthContext>,
 }
 
 /// Optional check run inside every peer E2E inner TLS handshake, on both the caller and the
-/// origin side, after the peer's key has matched the pin learned from the broker. Returning
-/// `false` fails the handshake with a TLS `access_denied` alert: a dial returns an error, and
-/// an origin drops the attempt without ever surfacing a session.
+/// origin side, after the peer's key has matched the pin learned from the broker.
+///
+/// [`HandshakeVerdict::Reject`] fails the handshake and sends the peer the chosen TLS alert,
+/// which its dial or accept reports as [`Error::HandshakeRejected`].
+/// [`HandshakeVerdict::Ignore`] fails it and sends the peer nothing more, so the peer only
+/// times out. Either way a dial on this side returns [`Error::HandshakeRejected`] without
+/// retrying over the relay, and an origin never surfaces a session.
 ///
 /// It runs on the endpoint's driver thread and must not block. Not invoked for OAuth HTTP/3
 /// gateway sessions, whose transport peer is the Tk Link gateway.
-pub type HandshakeVerifier = Arc<dyn Fn(&HandshakePeer<'_>) -> bool + Send + Sync>;
+pub type HandshakeVerifier = Arc<dyn Fn(&HandshakePeer<'_>) -> HandshakeVerdict + Send + Sync>;
+
+/// Remembers a verifier's refusal where the driver that owns the connection can see it.
+fn record_refusal(
+    seen: &OnceLock<HandshakeVerdict>,
+    verdict: HandshakeVerdict,
+) -> HandshakeVerdict {
+    if verdict != HandshakeVerdict::Accept {
+        let _ = seen.set(verdict);
+    }
+    verdict
+}
 
 /// Timeouts, polling cadence, and lifecycle limits for a [`DeviceEndpoint`].
 #[derive(Debug, Clone)]
@@ -1760,6 +1783,8 @@ struct OriginAdmissionConn {
     local_scids: Vec<Vec<u8>>,
     spare_cids: VecDeque<SuppliedCid>,
     peer_key_rejected: Arc<AtomicBool>,
+    /// What this endpoint's handshake verifier decided, once it has refused the peer.
+    local_verdict: Arc<OnceLock<HandshakeVerdict>>,
     verified_peer_cert_der: Option<Vec<u8>>,
     state: OriginConnState,
     handshake_deadline: Instant,
@@ -1908,6 +1933,8 @@ struct OutboundAdmissionConn {
     predial: Option<PreDialDiscovery>,
     confirmed_1rtt: bool,
     fallback_to_relay: bool,
+    /// What this endpoint's handshake verifier decided, once it has refused the peer.
+    local_verdict: Arc<OnceLock<HandshakeVerdict>>,
     attempt_deadline: Instant,
     state: OutboundState,
     reply: Option<mpsc::SyncSender<Result<AdmissionSession>>>,
@@ -4696,6 +4723,7 @@ impl DeviceDriver {
                                 predial: Some(predial),
                                 confirmed_1rtt: false,
                                 fallback_to_relay,
+                                local_verdict: Arc::new(OnceLock::new()),
                                 attempt_deadline: now + direct_timeout,
                                 state: OutboundState::Discovering,
                                 reply: Some(reply),
@@ -4857,17 +4885,25 @@ impl DeviceDriver {
             .client_identity_override
             .as_ref()
             .unwrap_or(&self.config.device_identity);
+        let local_verdict = Arc::new(OnceLock::new());
         let peer_check = self.config.handshake_verifier.clone().map(|verify| {
             let admission_id = admission.admission_id.clone();
             let service_id = admission.service_id.clone();
-            Box::new(move |cert_der: &[u8]| {
-                verify(&HandshakePeer {
-                    role: AdmissionRole::Caller,
-                    admission_id: &admission_id,
-                    service_id: &service_id,
-                    cert_der,
-                    auth_context: None,
-                })
+            let local_verdict = local_verdict.clone();
+            Box::new(move |cert_der: &[u8], chain_der: &[Vec<u8>]| {
+                record_refusal(
+                    &local_verdict,
+                    verify(&HandshakePeer {
+                        role: AdmissionRole::Caller,
+                        admission_id: &admission_id,
+                        service_id: &service_id,
+                        path,
+                        remote_addr: target_addr,
+                        cert_der,
+                        chain_der,
+                        auth_context: None,
+                    }),
+                )
             }) as PeerCertCheck
         });
         let mut cfg = build_admission_client_quic_config(
@@ -4913,6 +4949,7 @@ impl DeviceDriver {
             predial: None,
             confirmed_1rtt: false,
             fallback_to_relay,
+            local_verdict,
             attempt_deadline: now + timeout,
             state: OutboundState::Handshaking,
             reply: Some(reply),
@@ -4991,7 +5028,16 @@ impl DeviceDriver {
                         ));
                         continue;
                     };
-                    if conn.is_established() && sess.confirmed_1rtt {
+                    if sess.local_verdict.get() == Some(&HandshakeVerdict::Ignore) {
+                        // Dropped without a word: nothing is sent, and no relay retry.
+                        actions.push(OutboundAction::Remove(
+                            id,
+                            Error::HandshakeRejected {
+                                by_peer: false,
+                                alert: None,
+                            },
+                        ));
+                    } else if conn.is_established() && sess.confirmed_1rtt {
                         // Verify ALPN and pinned origin SPKI (defense-in-depth).
                         let alpn_ok = conn.application_proto() == sess.alpn.as_slice();
                         let cert_der = conn.peer_cert().map(ToOwned::to_owned);
@@ -5084,8 +5130,13 @@ impl DeviceDriver {
                             }));
                         }
                     } else if conn.is_closed() || conn.is_draining() {
-                        let err = classify_quic_close("admission caller handshake", conn);
-                        if sess.fallback_to_relay && sess.admission.expires_at > now_unix_secs() {
+                        let err = classify_handshake_close("admission caller handshake", conn);
+                        // A refusal by this endpoint's verifier is final: the relay path
+                        // reaches the same peer.
+                        if sess.local_verdict.get().is_none()
+                            && sess.fallback_to_relay
+                            && sess.admission.expires_at > now_unix_secs()
+                        {
                             actions.push(OutboundAction::FallbackToRelay(id));
                         } else {
                             actions.push(OutboundAction::Remove(id, err));
@@ -5581,6 +5632,7 @@ impl DeviceDriver {
             }
         };
         let peer_key_rejected = Arc::new(AtomicBool::new(false));
+        let local_verdict = Arc::new(OnceLock::new());
         let idle_ms = self.config.timeouts.idle_timeout.as_millis() as u64;
         let peer_check = self
             .config
@@ -5591,14 +5643,22 @@ impl DeviceDriver {
                 let admission_id = auth.admission_id.clone();
                 let service_id = auth.service_id.clone();
                 let auth_context = auth.auth_context.clone();
-                Box::new(move |cert_der: &[u8]| {
-                    verify(&HandshakePeer {
-                        role: AdmissionRole::Origin,
-                        admission_id: &admission_id,
-                        service_id: &service_id,
-                        cert_der,
-                        auth_context: Some(&auth_context),
-                    })
+                let (path, remote_addr) = (auth.path, auth.client_addr);
+                let local_verdict = local_verdict.clone();
+                Box::new(move |cert_der: &[u8], chain_der: &[Vec<u8>]| {
+                    record_refusal(
+                        &local_verdict,
+                        verify(&HandshakePeer {
+                            role: AdmissionRole::Origin,
+                            admission_id: &admission_id,
+                            service_id: &service_id,
+                            path,
+                            remote_addr,
+                            cert_der,
+                            chain_der,
+                            auth_context: Some(&auth_context),
+                        }),
+                    )
                 }) as PeerCertCheck
             });
         let Ok(mut server_cfg) = build_admission_server_quic_config(
@@ -5674,6 +5734,7 @@ impl DeviceDriver {
                 local_scids,
                 spare_cids,
                 peer_key_rejected,
+                local_verdict,
                 verified_peer_cert_der: None,
                 state: OriginConnState::Handshaking,
                 handshake_deadline: now + handshake_ttl,
@@ -5772,7 +5833,11 @@ impl DeviceDriver {
         for (&id, sess) in &mut self.origin_sessions {
             Self::retire_cid_routes(&mut sess.conn, &mut sess.local_scids, &mut self.cid_routes);
             if sess.peer_key_rejected.load(Ordering::Acquire) {
-                silent_drops.push((id, "peer_key_mismatch"));
+                let reason = match sess.local_verdict.get() {
+                    Some(_) => "handshake_verifier_ignored",
+                    None => "peer_key_mismatch",
+                };
+                silent_drops.push((id, reason));
                 continue;
             }
 
@@ -6632,6 +6697,9 @@ impl DeviceDriver {
         }
 
         for (&id, sess) in &mut self.outbound_sessions {
+            if sess.local_verdict.get() == Some(&HandshakeVerdict::Ignore) {
+                continue;
+            }
             let Some(ref mut conn) = sess.conn else {
                 continue;
             };

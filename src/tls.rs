@@ -450,16 +450,146 @@ fn parse_client_hello_body_sni(body: &[u8]) -> Result<Option<String>> {
     parse_client_hello_sni(&message)
 }
 
-/// An extra check on the peer's leaf certificate (DER), run inside the inner TLS handshake
-/// after the key pin has matched. Returning `false` fails the handshake.
-pub(crate) type PeerCertCheck = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
+/// A TLS alert a [`HandshakeVerdict::Reject`] sends to the peer, and the alert a failed inner
+/// handshake reports in [`Error::HandshakeRejected`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HandshakeAlert {
+    /// `handshake_failure` (40).
+    HandshakeFailure,
+    /// `bad_certificate` (42).
+    BadCertificate,
+    /// `unsupported_certificate` (43).
+    UnsupportedCertificate,
+    /// `certificate_revoked` (44).
+    CertificateRevoked,
+    /// `certificate_expired` (45).
+    CertificateExpired,
+    /// `certificate_unknown` (46).
+    CertificateUnknown,
+    /// `unknown_ca` (48).
+    UnknownCa,
+    /// `access_denied` (49).
+    AccessDenied,
+    /// `certificate_required` (116).
+    CertificateRequired,
+    /// `no_application_protocol` (120).
+    NoApplicationProtocol,
+    /// Any other alert, by its TLS alert description code. Alerts received from a peer can
+    /// carry any code. A verifier can send `illegal_parameter` (47), `insufficient_security`
+    /// (71), `internal_error` (80) and `unrecognized_name` (112) this way; any other code is
+    /// sent as `handshake_failure`.
+    Other(u8),
+}
 
-/// Whether `check`, when there is one, accepts `cert`.
-fn peer_cert_accepted(check: Option<&PeerCertCheck>, cert: &boring::x509::X509) -> bool {
-    match check {
-        None => true,
-        Some(check) => cert.to_der().is_ok_and(|der| check(&der)),
+impl HandshakeAlert {
+    /// The TLS alert description code (RFC 8446 section 6).
+    pub fn code(self) -> u8 {
+        match self {
+            Self::HandshakeFailure => 40,
+            Self::BadCertificate => 42,
+            Self::UnsupportedCertificate => 43,
+            Self::CertificateRevoked => 44,
+            Self::CertificateExpired => 45,
+            Self::CertificateUnknown => 46,
+            Self::UnknownCa => 48,
+            Self::AccessDenied => 49,
+            Self::CertificateRequired => 116,
+            Self::NoApplicationProtocol => 120,
+            Self::Other(code) => code,
+        }
     }
+
+    /// The alert for a TLS alert description code.
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            40 => Self::HandshakeFailure,
+            42 => Self::BadCertificate,
+            43 => Self::UnsupportedCertificate,
+            44 => Self::CertificateRevoked,
+            45 => Self::CertificateExpired,
+            46 => Self::CertificateUnknown,
+            48 => Self::UnknownCa,
+            49 => Self::AccessDenied,
+            116 => Self::CertificateRequired,
+            120 => Self::NoApplicationProtocol,
+            other => Self::Other(other),
+        }
+    }
+
+    /// The alert's name in the TLS specification, such as `access_denied`.
+    pub fn name(self) -> &'static str {
+        crate::error::tls_alert_name(self.code())
+    }
+}
+
+impl std::fmt::Display for HandshakeAlert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.name(), self.code())
+    }
+}
+
+/// What a [`HandshakeVerifier`](crate::HandshakeVerifier) decides about the peer of an inner
+/// handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeVerdict {
+    /// Let the handshake complete.
+    Accept,
+    /// Fail the handshake and tell the peer why: it receives this alert.
+    Reject(HandshakeAlert),
+    /// Fail the handshake and send the peer nothing further, so it sees only a timeout.
+    Ignore,
+}
+
+/// An extra check run inside the inner TLS handshake after the key pin has matched, given the
+/// peer's leaf certificate and then the certificates it sent after the leaf (both DER).
+pub(crate) type PeerCertCheck = Box<dyn Fn(&[u8], &[Vec<u8>]) -> HandshakeVerdict + Send + Sync>;
+
+/// What `check`, when there is one, decides about the certificates the peer presented.
+fn peer_cert_verdict(
+    check: Option<&PeerCertCheck>,
+    ssl: &boring::ssl::SslRef,
+    leaf: &boring::x509::X509,
+) -> HandshakeVerdict {
+    let Some(check) = check else {
+        return HandshakeVerdict::Accept;
+    };
+    let unreadable = HandshakeVerdict::Reject(HandshakeAlert::BadCertificate);
+    let Ok(leaf_der) = leaf.to_der() else {
+        return unreadable;
+    };
+    // Whether the stack includes the leaf differs between the client and server side.
+    let mut rest = Vec::new();
+    for cert in ssl.peer_cert_chain().into_iter().flatten() {
+        match cert.to_der() {
+            Ok(der) if der != leaf_der => rest.push(der),
+            Ok(_) => {}
+            Err(_) => return unreadable,
+        }
+    }
+    check(&leaf_der, &rest)
+}
+
+/// The verify-callback failure that makes BoringSSL send `alert`.
+fn verify_failure(alert: HandshakeAlert) -> SslVerifyError {
+    let alert = match alert.code() {
+        40 => SslAlert::HANDSHAKE_FAILURE,
+        42 => SslAlert::BAD_CERTIFICATE,
+        43 => SslAlert::UNSUPPORTED_CERTIFICATE,
+        44 => SslAlert::CERTIFICATE_REVOKED,
+        45 => SslAlert::CERTIFICATE_EXPIRED,
+        46 => SslAlert::CERTIFICATE_UNKNOWN,
+        47 => SslAlert::ILLEGAL_PARAMETER,
+        48 => SslAlert::UNKNOWN_CA,
+        49 => SslAlert::ACCESS_DENIED,
+        71 => SslAlert::INSUFFICIENT_SECURITY,
+        80 => SslAlert::INTERNAL_ERROR,
+        112 => SslAlert::UNRECOGNIZED_NAME,
+        116 => SslAlert::CERTIFICATE_REQUIRED,
+        120 => SslAlert::NO_APPLICATION_PROTOCOL,
+        _ => SslAlert::HANDSHAKE_FAILURE,
+    };
+    SslVerifyError::Invalid(alert)
 }
 
 /// Builds a native-admission caller `quiche::Config` that presents `client_identity` for
@@ -495,11 +625,13 @@ pub(crate) fn build_admission_client_quic_config(
         let actual = x509_spki_sha256(&cert)
             .map_err(|_| SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE))?;
         if !constant_time_eq_32(&actual, &expected_origin_spki) {
-            Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE))
-        } else if peer_cert_accepted(peer_check.as_ref(), &cert) {
-            Ok(())
-        } else {
-            Err(SslVerifyError::Invalid(SslAlert::ACCESS_DENIED))
+            return Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE));
+        }
+        match peer_cert_verdict(peer_check.as_ref(), ssl, &cert) {
+            HandshakeVerdict::Accept => Ok(()),
+            HandshakeVerdict::Reject(alert) => Err(verify_failure(alert)),
+            // The caller's driver sees the verdict through the check and sends nothing more.
+            HandshakeVerdict::Ignore => Err(SslVerifyError::Invalid(SslAlert::ACCESS_DENIED)),
         }
     });
     // IMPORTANT: Do NOT call `config.verify_peer(...)` after setting `set_custom_verify_callback`,
@@ -525,9 +657,10 @@ pub(crate) fn build_admission_client_quic_config(
 /// requires a TLS 1.3 client certificate (`FAIL_IF_NO_PEER_CERT`), and pins the caller's
 /// leaf SPKI to `expected_peer_spki` (learned solely from authenticated control).
 ///
-/// When the peer omits a certificate or presents a non-matching SPKI, `peer_key_rejected`
-/// is set to `true` and verification fails before handshake completion so the driver can
-/// drop the connection silently without sending a custom wire error or exposing app access.
+/// When the peer omits a certificate or presents a non-matching SPKI, or `peer_check` returns
+/// [`HandshakeVerdict::Ignore`], `peer_key_rejected` is set to `true` and verification fails
+/// before handshake completion so the driver can drop the connection silently without sending
+/// a custom wire error or exposing app access.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_admission_server_quic_config(
     server_identity: &TlsIdentity,
@@ -564,12 +697,16 @@ pub(crate) fn build_admission_server_quic_config(
             };
             if !constant_time_eq_32(&actual, &expected_peer_spki) {
                 peer_key_rejected.store(true, Ordering::Release);
-                Err(SslVerifyError::Invalid(SslAlert::CERTIFICATE_UNKNOWN))
-            } else if peer_cert_accepted(peer_check.as_ref(), &cert) {
-                Ok(())
-            } else {
-                peer_key_rejected.store(true, Ordering::Release);
-                Err(SslVerifyError::Invalid(SslAlert::ACCESS_DENIED))
+                return Err(SslVerifyError::Invalid(SslAlert::CERTIFICATE_UNKNOWN));
+            }
+            match peer_cert_verdict(peer_check.as_ref(), ssl, &cert) {
+                HandshakeVerdict::Accept => Ok(()),
+                // The key is the admitted one, so the peer is told why it was refused.
+                HandshakeVerdict::Reject(alert) => Err(verify_failure(alert)),
+                HandshakeVerdict::Ignore => {
+                    peer_key_rejected.store(true, Ordering::Release);
+                    Err(SslVerifyError::Invalid(SslAlert::ACCESS_DENIED))
+                }
             }
         },
     );
@@ -1070,8 +1207,35 @@ mod tests {
         client_check: Option<PeerCertCheck>,
         server_check: Option<PeerCertCheck>,
     ) -> (bool, bool, bool) {
-        let origin_id = make_self_signed_identity("origin-device");
-        let caller_id = make_self_signed_identity("caller-device");
+        handshake_between(
+            make_self_signed_identity("origin-device"),
+            make_self_signed_identity("caller-device"),
+            client_check,
+            server_check,
+        )
+    }
+
+    fn handshake_between(
+        origin_id: TlsIdentity,
+        caller_id: TlsIdentity,
+        client_check: Option<PeerCertCheck>,
+        server_check: Option<PeerCertCheck>,
+    ) -> (bool, bool, bool) {
+        handshake_alerts_between(origin_id, caller_id, client_check, server_check).0
+    }
+
+    /// Like [`handshake_between`], and also the TLS alert each side received from the other:
+    /// `(alert the client received, alert the server received)`.
+    #[allow(clippy::type_complexity)]
+    fn handshake_alerts_between(
+        origin_id: TlsIdentity,
+        caller_id: TlsIdentity,
+        client_check: Option<PeerCertCheck>,
+        server_check: Option<PeerCertCheck>,
+    ) -> (
+        (bool, bool, bool),
+        (Option<HandshakeAlert>, Option<HandshakeAlert>),
+    ) {
         let client_addr: std::net::SocketAddr = "127.0.0.1:41021".parse().unwrap();
         let server_addr: std::net::SocketAddr = "127.0.0.1:41022".parse().unwrap();
         let mut client_cfg = build_admission_client_quic_config(
@@ -1141,10 +1305,18 @@ mod tests {
                 break;
             }
         }
+        let received = |conn: &quiche::Connection| {
+            conn.peer_error()
+                .filter(|err| !err.is_app && (0x0100..=0x01ff).contains(&err.error_code))
+                .map(|err| HandshakeAlert::from_code((err.error_code & 0xff) as u8))
+        };
         (
-            client.is_established() && !client.is_closed() && client.peer_error().is_none(),
-            server.is_established(),
-            rejected.load(Ordering::Acquire),
+            (
+                client.is_established() && !client.is_closed() && client.peer_error().is_none(),
+                server.is_established(),
+                rejected.load(Ordering::Acquire),
+            ),
+            (received(&client), received(&server)),
         )
     }
 
@@ -1156,9 +1328,10 @@ mod tests {
         let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
         let record = |seen: &Arc<Mutex<Vec<Vec<u8>>>>| -> Option<PeerCertCheck> {
             let seen = seen.clone();
-            Some(Box::new(move |der: &[u8]| {
+            Some(Box::new(move |der: &[u8], rest: &[Vec<u8>]| {
+                assert!(rest.is_empty());
                 seen.lock().unwrap().push(der.to_vec());
-                true
+                HandshakeVerdict::Accept
             }))
         };
         assert_eq!(
@@ -1170,16 +1343,183 @@ mod tests {
         assert!(seen.iter().all(|der| spki_sha256(der).is_ok()));
         assert_ne!(seen.first(), seen.last());
 
-        // The caller refuses the origin: neither side is established.
-        let (client, server, _) = handshake_with_checks(Some(Box::new(|_| false)), None);
-        assert!(!client);
-        assert!(!server);
+        let identities = || {
+            (
+                make_self_signed_identity("origin-device"),
+                make_self_signed_identity("caller-device"),
+            )
+        };
+        let reject = |alert| -> Option<PeerCertCheck> {
+            Some(Box::new(move |_, _| HandshakeVerdict::Reject(alert)))
+        };
 
-        // The origin refuses the caller: it never establishes and flags the peer.
-        let (client, server, flagged) = handshake_with_checks(None, Some(Box::new(|_| false)));
+        // The caller rejects the origin: neither side is established, and the origin receives
+        // exactly the alert the caller chose.
+        let (origin, caller) = identities();
+        let ((client, server, flagged), (_, server_received)) = handshake_alerts_between(
+            origin,
+            caller,
+            reject(HandshakeAlert::CertificateExpired),
+            None,
+        );
+        assert!(!client && !server && !flagged);
+        assert_eq!(server_received, Some(HandshakeAlert::CertificateExpired));
+
+        // The origin rejects the caller: the caller receives the chosen alert, and the origin
+        // does not flag the peer for a silent drop, because the alert has to be sent.
+        for alert in [
+            HandshakeAlert::NoApplicationProtocol,
+            HandshakeAlert::UnknownCa,
+            HandshakeAlert::Other(80),
+        ] {
+            let (origin, caller) = identities();
+            let ((client, server, flagged), (client_received, _)) =
+                handshake_alerts_between(origin, caller, None, reject(alert));
+            assert!(!client && !server && !flagged);
+            assert_eq!(client_received, Some(alert));
+        }
+
+        // A code BoringSSL cannot send goes out as handshake_failure.
+        let (origin, caller) = identities();
+        let (_, (client_received, _)) =
+            handshake_alerts_between(origin, caller, None, reject(HandshakeAlert::Other(200)));
+        assert_eq!(client_received, Some(HandshakeAlert::HandshakeFailure));
+
+        // The origin ignores the caller: it never establishes and flags the peer, which is
+        // what stops the driver from sending anything further.
+        let (client, server, flagged) =
+            handshake_with_checks(None, Some(Box::new(|_, _| HandshakeVerdict::Ignore)));
         assert!(!client);
         assert!(!server);
         assert!(flagged);
+    }
+
+    #[test]
+    fn handshake_alert_codes_round_trip() {
+        for code in 0..=u8::MAX {
+            assert_eq!(HandshakeAlert::from_code(code).code(), code);
+        }
+        assert_eq!(
+            HandshakeAlert::AccessDenied.to_string(),
+            "access_denied (49)"
+        );
+        assert_eq!(HandshakeAlert::Other(200).to_string(), "tls_alert (200)");
+    }
+
+    /// A leaf issued by an intermediate issued by a root: the identity presents leaf then
+    /// intermediate, and the root's DER is returned for the verifying side to trust.
+    fn make_ca_issued_identity(cn: &str) -> (TlsIdentity, Vec<u8>) {
+        use boring::{
+            asn1::Asn1Time,
+            bn::BigNum,
+            ec::{EcGroup, EcKey},
+            hash::MessageDigest,
+            nid::Nid,
+            pkey::Private,
+            x509::{X509, X509Builder, X509NameBuilder},
+        };
+        let issue = |cn: &str, issuer: Option<(&X509, &PKey<Private>)>| {
+            let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+            let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", cn).unwrap();
+            let name = name.build();
+            let mut x509 = X509Builder::new().unwrap();
+            x509.set_version(2).unwrap();
+            let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+            x509.set_serial_number(&serial).unwrap();
+            x509.set_subject_name(&name).unwrap();
+            x509.set_pubkey(&key).unwrap();
+            x509.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            x509.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+                .unwrap();
+            match issuer {
+                Some((cert, issuer_key)) => {
+                    x509.set_issuer_name(cert.subject_name()).unwrap();
+                    x509.sign(issuer_key, MessageDigest::sha256()).unwrap();
+                }
+                None => {
+                    x509.set_issuer_name(&name).unwrap();
+                    x509.sign(&key, MessageDigest::sha256()).unwrap();
+                }
+            }
+            (x509.build(), key)
+        };
+        let (root, root_key) = issue("app-root", None);
+        let (intermediate, intermediate_key) = issue("app-intermediate", Some((&root, &root_key)));
+        let (leaf, leaf_key) = issue(cn, Some((&intermediate, &intermediate_key)));
+        let identity = TlsIdentity::from_der_chain(
+            vec![leaf.to_der().unwrap(), intermediate.to_der().unwrap()],
+            leaf_key.private_key_to_der_pkcs8().unwrap(),
+        )
+        .unwrap();
+        (identity, root.to_der().unwrap())
+    }
+
+    #[test]
+    fn a_peer_check_is_given_the_chain_the_peer_sent_so_it_can_verify_the_issuer() {
+        use boring::x509::X509;
+
+        // Accepts a peer whose leaf chains through what it sent to `root`.
+        let issued_by = |root_der: Vec<u8>| -> Option<PeerCertCheck> {
+            Some(Box::new(move |leaf: &[u8], rest: &[Vec<u8>]| {
+                let refuse = HandshakeVerdict::Reject(HandshakeAlert::UnknownCa);
+                let (Ok(leaf), Ok(root)) = (X509::from_der(leaf), X509::from_der(&root_der)) else {
+                    return refuse;
+                };
+                let [intermediate] = rest else {
+                    return refuse;
+                };
+                let Ok(intermediate) = X509::from_der(intermediate) else {
+                    return refuse;
+                };
+                let signed = |cert: &X509, by: &X509| {
+                    by.public_key()
+                        .and_then(|key| cert.verify(&key))
+                        .unwrap_or(false)
+                };
+                if signed(&leaf, &intermediate) && signed(&intermediate, &root) {
+                    HandshakeVerdict::Accept
+                } else {
+                    refuse
+                }
+            }))
+        };
+
+        // Both sides present CA-issued chains and verify each other's issuer.
+        let (origin_id, origin_root) = make_ca_issued_identity("origin-device");
+        let (caller_id, caller_root) = make_ca_issued_identity("caller-device");
+        assert_eq!(
+            handshake_between(
+                origin_id,
+                caller_id,
+                issued_by(origin_root.clone()),
+                issued_by(caller_root),
+            ),
+            (true, true, false)
+        );
+
+        // A peer issued by a different authority is refused, on each side.
+        let (origin_id, _) = make_ca_issued_identity("origin-device");
+        let (caller_id, caller_root) = make_ca_issued_identity("caller-device");
+        let (client, server, _) = handshake_between(
+            origin_id,
+            caller_id,
+            issued_by(origin_root.clone()),
+            issued_by(caller_root),
+        );
+        assert!(!client && !server);
+        let (origin_id, origin_root) = make_ca_issued_identity("origin-device");
+        let (caller_id, _) = make_ca_issued_identity("caller-device");
+        let ((client, server, flagged), (client_received, _)) = handshake_alerts_between(
+            origin_id,
+            caller_id,
+            issued_by(origin_root.clone()),
+            issued_by(origin_root),
+        );
+        assert!(!client && !server && !flagged);
+        assert_eq!(client_received, Some(HandshakeAlert::UnknownCa));
     }
 
     #[test]

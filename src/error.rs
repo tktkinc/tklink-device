@@ -2,6 +2,8 @@
 
 use std::io;
 
+use crate::tls::HandshakeAlert;
+
 /// Convenient result alias for [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -35,6 +37,18 @@ pub enum Error {
         message: Option<String>,
     },
 
+    /// An inner (device-to-device) handshake was refused. `by_peer` says which side refused.
+    /// `alert` is the TLS alert that was sent, or `None` when this endpoint's handshake
+    /// verifier returned [`HandshakeVerdict::Ignore`](crate::HandshakeVerdict::Ignore) and
+    /// nothing was sent.
+    #[error("inner handshake refused by {}{}", if *.by_peer { "the peer" } else { "this endpoint" }, format_opt_alert(.alert))]
+    HandshakeRejected {
+        /// `true` when the peer sent the alert, `false` when this endpoint refused the peer.
+        by_peer: bool,
+        /// The TLS alert, when one was sent.
+        alert: Option<HandshakeAlert>,
+    },
+
     /// Wire framing or relay protocol contract violation.
     #[error("protocol error: {0}")]
     Protocol(String),
@@ -64,6 +78,37 @@ fn format_opt_message(msg: &Option<String>) -> String {
         Some(m) if !m.is_empty() => format!(": {m}"),
         _ => String::new(),
     }
+}
+
+fn format_opt_alert(alert: &Option<HandshakeAlert>) -> String {
+    match alert {
+        Some(alert) => format!(" with TLS alert {alert}"),
+        None => " without a response".to_owned(),
+    }
+}
+
+/// Like [`classify_quic_close`] for an inner handshake that did not complete: a TLS alert
+/// from either side becomes a typed [`Error::HandshakeRejected`].
+pub(crate) fn classify_handshake_close(label: &str, conn: &quiche::Connection) -> Error {
+    let alert_of = |err: &quiche::ConnectionError| {
+        (!err.is_app && (0x0100..=0x01ff).contains(&err.error_code))
+            .then(|| HandshakeAlert::from_code((err.error_code & 0xff) as u8))
+    };
+    if !conn.is_timed_out() {
+        if let Some(alert) = conn.peer_error().and_then(alert_of) {
+            return Error::HandshakeRejected {
+                by_peer: true,
+                alert: Some(alert),
+            };
+        }
+        if let Some(alert) = conn.local_error().and_then(alert_of) {
+            return Error::HandshakeRejected {
+                by_peer: false,
+                alert: Some(alert),
+            };
+        }
+    }
+    classify_quic_close(label, conn)
 }
 
 pub(crate) fn classify_quic_close(label: &str, conn: &quiche::Connection) -> Error {
@@ -103,7 +148,7 @@ pub(crate) fn classify_quic_close(label: &str, conn: &quiche::Connection) -> Err
     Error::Closed(format!("{label} closed"))
 }
 
-fn tls_alert_name(alert: u8) -> &'static str {
+pub(crate) fn tls_alert_name(alert: u8) -> &'static str {
     match alert {
         0 => "close_notify",
         40 => "handshake_failure",
