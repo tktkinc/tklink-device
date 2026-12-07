@@ -9,7 +9,7 @@ repository = "https://github.com/tktkinc/tklink-device"
 readme = "README.md"
 keywords = ["quic", "http3", "relay", "mtls", "tklink"]
 categories = ["network-programming"]
-exclude = [".gitignore", "scripts/"]
+exclude = [".gitignore"]
 
 [lib]
 name = "tklink_device"

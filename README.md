@@ -215,26 +215,13 @@ This crate does **not** support `wasm32-unknown-unknown` or browser runtimes:
 ### Unit tests, lints, and formatting
 
 ```sh
-cd sdk/rust/tklink-device
 cargo fmt --check
 cargo test --lib
 cargo clippy --all-targets -- -D warnings
 cargo package --list --allow-dirty
 ```
 
-### Opt-in real broker end-to-end interop suite
+### Broker interop suite
 
-Exercises both Rust Caller and Rust Origin against the real Elixir `TkLink.HTTP3.Supervisor`,
-`TkLinkWeb.Endpoint`, `ClientCertPolicy`, and a second Rust device endpoint
-(`ALPN: tklk-inner-test`) with strict DNS-SAN TLS verification, QUIC Retry, inner mTLS,
-negative auth/TLS tests, and mid-session grant revocation / origin teardown:
-
-```sh
-cd sdk/rust/tklink-device
-TKLINK_BROKER_INTEROP=1 \
-  PGHOST=/private/tmp/tklink_rust_sdk_pg \
-  PGUSER=sdk_test \
-  TKLINK_TEST_DATABASE=tklink_rust_sdk \
-  PORT=4095 \
-  cargo test --test broker_interop -- --nocapture --test-threads=1
-```
+The end-to-end suite that runs this crate against a real broker lives with the broker, in
+the `tk-link` repository under `sdk/rust/interop`, which uses this repository as a submodule.
