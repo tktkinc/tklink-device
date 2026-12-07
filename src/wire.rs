@@ -871,9 +871,17 @@ pub struct AuthContext {
     /// Verified QUIC transport peer certificate context (`None` on consent-time notices with no transport yet).
     #[serde(default)]
     pub transport_peer: Option<TransportPeerContext>,
+    /// The user the caller acts as: the owner of the caller's principal for `Mtls` (`None`
+    /// when the principal has no owner), and the signed-in user (the OAuth `sub`) for `Oauth`.
+    #[serde(default)]
+    pub user_id: Option<String>,
     /// Standard RFC 7662 / RFC 8707 OAuth context (`Some` when `auth_method == Oauth`; `None` for `Mtls`).
     #[serde(default)]
     pub oauth: Option<OAuthAuthContext>,
+    /// Anything else the broker attests that this SDK version does not interpret, keyed by
+    /// JSON name. New attested facts arrive here without an SDK update.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Authenticated subject kind derived solely from `devices.<base>` control plane.
@@ -2071,6 +2079,15 @@ fn validate_auth_context_envelope(
             let oauth = ctx.oauth.as_ref().ok_or_else(|| {
                 Error::Protocol("oauth auth_context missing standard oauth object".into())
             })?;
+            if ctx
+                .user_id
+                .as_deref()
+                .is_some_and(|user| user != ctx.subject_id)
+            {
+                return Err(Error::Protocol(
+                    "oauth auth_context user_id disagrees with subject_id".into(),
+                ));
+            }
             if oauth.iss.is_empty() || oauth.sub != ctx.subject_id || oauth.client_id.is_empty() {
                 return Err(Error::Protocol(
                     "oauth auth_context missing required standard claims or sub mismatch".into(),
@@ -3003,6 +3020,42 @@ mod tests {
             &batch.notices[..],
             [AdmissionNotice::Unknown(n)] if n.error.is_some()
         ));
+    }
+
+    #[test]
+    fn auth_context_carries_the_user_and_keeps_facts_this_sdk_does_not_know() {
+        let ctx: AuthContext = serde_json::from_value(serde_json::json!({
+            "service": "11111111-1111-4111-8111-111111111111",
+            "service_grant_id": "grant-1",
+            "auth_method": "mtls",
+            "subject_kind": "principal",
+            "subject_id": "p1",
+            "user_id": "u1",
+            "device_attestation": {"kind": "app_attest"},
+            "transport_peer": null,
+            "oauth": null
+        }))
+        .unwrap();
+        assert_eq!(ctx.user_id.as_deref(), Some("u1"));
+        assert_eq!(
+            ctx.extra.get("device_attestation"),
+            Some(&serde_json::json!({"kind": "app_attest"}))
+        );
+        assert_eq!(ctx.extra.len(), 1);
+
+        // A principal with no owner: the broker sends null, and an older broker omits the key.
+        for explicit_null in [true, false] {
+            let mut raw = serde_json::json!({
+                "service": "s", "service_grant_id": "g", "auth_method": "mtls",
+                "subject_kind": "principal", "subject_id": "p1"
+            });
+            if explicit_null {
+                raw["user_id"] = serde_json::Value::Null;
+            }
+            let ctx: AuthContext = serde_json::from_value(raw).unwrap();
+            assert_eq!(ctx.user_id, None);
+            assert!(ctx.extra.is_empty());
+        }
     }
 
     #[test]
