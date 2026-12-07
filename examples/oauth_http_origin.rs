@@ -95,6 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         serving_identity: None,
         inner_alpns: vec![b"h3".to_vec(), b"tk-demo/1".to_vec()],
         authorizer: None,
+        handshake_verifier: None,
         max_pending_attempts: 64,
         max_sessions: 256,
         timeouts: DeviceTimeouts::default(),

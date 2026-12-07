@@ -19,7 +19,7 @@ use crate::{
     stream::{CmdQueue, RelayStream, StreamInner, lock_recover, wait_recover},
     stun::{BrokerStunProber, UdpRecoverySignal},
     tls::{
-        AdmissionProbe, TlsIdentity, TrustRoots, build_admission_client_quic_config,
+        AdmissionProbe, PeerCertCheck, TlsIdentity, TrustRoots, build_admission_client_quic_config,
         build_admission_server_quic_config, build_client_quic_config, constant_time_eq_32,
         random_bytes, spki_sha256,
     },
@@ -172,6 +172,31 @@ const BG_DISCOVERY_BACKOFF_MAX_MS: u64 = 4_000;
 /// authorized the end-user's OAuth token and per-grant `allowed_auth_methods`.
 pub type AdmissionAuthorizer = Arc<dyn Fn(&AdmittedNotice) -> bool + Send + Sync>;
 
+/// The peer of an inner (device-to-device) handshake, as a [`HandshakeVerifier`] sees it.
+#[derive(Debug)]
+pub struct HandshakePeer<'a> {
+    /// Which side this endpoint is: `Caller` when it dialled, `Origin` when it is serving.
+    pub role: AdmissionRole,
+    /// Admission the handshake belongs to.
+    pub admission_id: &'a str,
+    /// Target service UUID.
+    pub service_id: &'a str,
+    /// The peer's leaf certificate. Its key already matched the pin from the broker; nothing
+    /// else in it has been checked by anyone.
+    pub cert_der: &'a [u8],
+    /// Broker-verified authentication context of the caller (origin side only).
+    pub auth_context: Option<&'a AuthContext>,
+}
+
+/// Optional check run inside every peer E2E inner TLS handshake, on both the caller and the
+/// origin side, after the peer's key has matched the pin learned from the broker. Returning
+/// `false` fails the handshake with a TLS `access_denied` alert: a dial returns an error, and
+/// an origin drops the attempt without ever surfacing a session.
+///
+/// It runs on the endpoint's driver thread and must not block. Not invoked for OAuth HTTP/3
+/// gateway sessions, whose transport peer is the Tk Link gateway.
+pub type HandshakeVerifier = Arc<dyn Fn(&HandshakePeer<'_>) -> bool + Send + Sync>;
+
 /// Timeouts, polling cadence, and lifecycle limits for a [`DeviceEndpoint`].
 #[derive(Debug, Clone)]
 pub struct DeviceTimeouts {
@@ -236,6 +261,8 @@ pub struct DeviceConfig {
     pub inner_alpns: Vec<Vec<u8>>,
     /// Optional local origin-side policy hook checked against authenticated [`AdmittedNotice`].
     pub authorizer: Option<AdmissionAuthorizer>,
+    /// Optional check inside each peer E2E inner handshake, on both sides.
+    pub handshake_verifier: Option<HandshakeVerifier>,
     /// Maximum concurrent held incoming Initial attempts awaiting notices or `started` acks.
     pub max_pending_attempts: usize,
     /// Maximum concurrent active inbound origin admission sessions.
@@ -255,6 +282,7 @@ impl std::fmt::Debug for DeviceConfig {
             .field("serving_identity", &self.serving_identity.is_some())
             .field("inner_alpns", &self.inner_alpns)
             .field("authorizer", &self.authorizer.is_some())
+            .field("handshake_verifier", &self.handshake_verifier.is_some())
             .field("max_pending_attempts", &self.max_pending_attempts)
             .field("max_sessions", &self.max_sessions)
             .field("timeouts", &self.timeouts)
@@ -4829,9 +4857,23 @@ impl DeviceDriver {
             .client_identity_override
             .as_ref()
             .unwrap_or(&self.config.device_identity);
+        let peer_check = self.config.handshake_verifier.clone().map(|verify| {
+            let admission_id = admission.admission_id.clone();
+            let service_id = admission.service_id.clone();
+            Box::new(move |cert_der: &[u8]| {
+                verify(&HandshakePeer {
+                    role: AdmissionRole::Caller,
+                    admission_id: &admission_id,
+                    service_id: &service_id,
+                    cert_der,
+                    auth_context: None,
+                })
+            }) as PeerCertCheck
+        });
         let mut cfg = build_admission_client_quic_config(
             client_id,
             admission.origin_spki,
+            peer_check,
             &alpn,
             idle_ms,
             4,
@@ -5540,9 +5582,29 @@ impl DeviceDriver {
         };
         let peer_key_rejected = Arc::new(AtomicBool::new(false));
         let idle_ms = self.config.timeouts.idle_timeout.as_millis() as u64;
+        let peer_check = self
+            .config
+            .handshake_verifier
+            .clone()
+            .filter(|_| auth.session_mode == SessionMode::PeerE2e)
+            .map(|verify| {
+                let admission_id = auth.admission_id.clone();
+                let service_id = auth.service_id.clone();
+                let auth_context = auth.auth_context.clone();
+                Box::new(move |cert_der: &[u8]| {
+                    verify(&HandshakePeer {
+                        role: AdmissionRole::Origin,
+                        admission_id: &admission_id,
+                        service_id: &service_id,
+                        cert_der,
+                        auth_context: Some(&auth_context),
+                    })
+                }) as PeerCertCheck
+            });
         let Ok(mut server_cfg) = build_admission_server_quic_config(
             self.config.effective_serving_identity(),
             expected_peer_spki,
+            peer_check,
             peer_key_rejected.clone(),
             &alpn_refs,
             idle_ms,

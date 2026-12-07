@@ -55,7 +55,7 @@ pub mod wire;
 pub use admission::{
     AdmissionAuthorizer, AdmissionRole, AdmissionSession, AdmissionSessionInfo,
     ControlSessionTicket, DeviceConfig, DeviceEndpoint, DeviceTimeouts, DialOptions, DialStrategy,
-    H3ServiceListener, PathHealthSnapshot,
+    H3ServiceListener, HandshakePeer, HandshakeVerifier, PathHealthSnapshot,
 };
 pub use carrier::{CarrierConfig, ControlTransport, TransportPreference, TransportStats};
 pub use error::{Error, Result};

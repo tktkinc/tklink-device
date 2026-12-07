@@ -450,13 +450,27 @@ fn parse_client_hello_body_sni(body: &[u8]) -> Result<Option<String>> {
     parse_client_hello_sni(&message)
 }
 
+/// An extra check on the peer's leaf certificate (DER), run inside the inner TLS handshake
+/// after the key pin has matched. Returning `false` fails the handshake.
+pub(crate) type PeerCertCheck = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
+/// Whether `check`, when there is one, accepts `cert`.
+fn peer_cert_accepted(check: Option<&PeerCertCheck>, cert: &boring::x509::X509) -> bool {
+    match check {
+        None => true,
+        Some(check) => cert.to_der().is_ok_and(|der| check(&der)),
+    }
+}
+
 /// Builds a native-admission caller `quiche::Config` that presents `client_identity` for
 /// normal TLS 1.3 client-certificate proof and pins the origin's leaf certificate SPKI to
 /// `expected_origin_spki` (learned from the authenticated `POST /services/:id/admissions`
 /// control response, never from SNI).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_admission_client_quic_config(
     client_identity: &TlsIdentity,
     expected_origin_spki: [u8; 32],
+    peer_check: Option<PeerCertCheck>,
     alpn: &[u8],
     idle_timeout_ms: u64,
     active_cid_limit: u64,
@@ -480,10 +494,12 @@ pub(crate) fn build_admission_client_quic_config(
         };
         let actual = x509_spki_sha256(&cert)
             .map_err(|_| SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE))?;
-        if constant_time_eq_32(&actual, &expected_origin_spki) {
+        if !constant_time_eq_32(&actual, &expected_origin_spki) {
+            Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE))
+        } else if peer_cert_accepted(peer_check.as_ref(), &cert) {
             Ok(())
         } else {
-            Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE))
+            Err(SslVerifyError::Invalid(SslAlert::ACCESS_DENIED))
         }
     });
     // IMPORTANT: Do NOT call `config.verify_peer(...)` after setting `set_custom_verify_callback`,
@@ -516,6 +532,7 @@ pub(crate) fn build_admission_client_quic_config(
 pub(crate) fn build_admission_server_quic_config(
     server_identity: &TlsIdentity,
     expected_peer_spki: [u8; 32],
+    peer_check: Option<PeerCertCheck>,
     peer_key_rejected: Arc<AtomicBool>,
     alpns: &[&[u8]],
     idle_timeout_ms: u64,
@@ -545,11 +562,14 @@ pub(crate) fn build_admission_server_quic_config(
                 peer_key_rejected.store(true, Ordering::Release);
                 return Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE));
             };
-            if constant_time_eq_32(&actual, &expected_peer_spki) {
+            if !constant_time_eq_32(&actual, &expected_peer_spki) {
+                peer_key_rejected.store(true, Ordering::Release);
+                Err(SslVerifyError::Invalid(SslAlert::CERTIFICATE_UNKNOWN))
+            } else if peer_cert_accepted(peer_check.as_ref(), &cert) {
                 Ok(())
             } else {
                 peer_key_rejected.store(true, Ordering::Release);
-                Err(SslVerifyError::Invalid(SslAlert::CERTIFICATE_UNKNOWN))
+                Err(SslVerifyError::Invalid(SslAlert::ACCESS_DENIED))
             }
         },
     );
@@ -918,6 +938,7 @@ mod tests {
         let mut client_cfg = build_admission_client_quic_config(
             &caller_id,
             origin_id.spki_sha256().unwrap(),
+            None,
             b"tklink-test/1",
             10_000,
             4,
@@ -970,6 +991,7 @@ mod tests {
         let mut client_cfg = build_admission_client_quic_config(
             &caller_id,
             origin_id.spki_sha256().unwrap(),
+            None,
             b"tklink-test/1",
             10_000,
             4,
@@ -1042,6 +1064,124 @@ mod tests {
         assert!(parse_client_hello_body_sni(good.get(..good.len() - 3).unwrap()).is_err());
     }
 
+    /// Runs an inner handshake between two pinned identities with optional peer checks and
+    /// returns `(client established, server established, server flagged the peer)`.
+    fn handshake_with_checks(
+        client_check: Option<PeerCertCheck>,
+        server_check: Option<PeerCertCheck>,
+    ) -> (bool, bool, bool) {
+        let origin_id = make_self_signed_identity("origin-device");
+        let caller_id = make_self_signed_identity("caller-device");
+        let client_addr: std::net::SocketAddr = "127.0.0.1:41021".parse().unwrap();
+        let server_addr: std::net::SocketAddr = "127.0.0.1:41022".parse().unwrap();
+        let mut client_cfg = build_admission_client_quic_config(
+            &caller_id,
+            origin_id.spki_sha256().unwrap(),
+            client_check,
+            b"tklink-test/1",
+            10_000,
+            4,
+            16,
+            16,
+        )
+        .unwrap();
+        let rejected = Arc::new(AtomicBool::new(false));
+        let mut server_cfg = build_admission_server_quic_config(
+            &origin_id,
+            caller_id.spki_sha256().unwrap(),
+            server_check,
+            rejected.clone(),
+            &[b"tklink-test/1"],
+            10_000,
+            4,
+            16,
+            16,
+        )
+        .unwrap();
+        let mut client = quiche::connect(
+            Some("adm999.relay.tktk.link"),
+            &quiche::ConnectionId::from_ref(&[0x41; 16]),
+            client_addr,
+            server_addr,
+            &mut client_cfg,
+        )
+        .unwrap();
+        let mut server = quiche::accept(
+            &quiche::ConnectionId::from_ref(&[0x42; 17]),
+            None,
+            server_addr,
+            client_addr,
+            &mut server_cfg,
+        )
+        .unwrap();
+        let mut buf = [0u8; 1500];
+        for _ in 0..16 {
+            let mut moved = false;
+            while let Ok((n, _)) = client.send(&mut buf) {
+                moved = true;
+                let _ = server.recv(
+                    buf.get_mut(..n).unwrap(),
+                    quiche::RecvInfo {
+                        from: client_addr,
+                        to: server_addr,
+                    },
+                );
+            }
+            while let Ok((n, _)) = server.send(&mut buf) {
+                moved = true;
+                let _ = client.recv(
+                    buf.get_mut(..n).unwrap(),
+                    quiche::RecvInfo {
+                        from: server_addr,
+                        to: client_addr,
+                    },
+                );
+            }
+            if !moved {
+                break;
+            }
+        }
+        (
+            client.is_established() && !client.is_closed() && client.peer_error().is_none(),
+            server.is_established(),
+            rejected.load(Ordering::Acquire),
+        )
+    }
+
+    #[test]
+    fn a_peer_check_sees_the_pinned_certificate_and_can_fail_the_handshake_on_either_side() {
+        use std::sync::Mutex;
+
+        // Accepting checks see each peer's certificate and change nothing.
+        let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let record = |seen: &Arc<Mutex<Vec<Vec<u8>>>>| -> Option<PeerCertCheck> {
+            let seen = seen.clone();
+            Some(Box::new(move |der: &[u8]| {
+                seen.lock().unwrap().push(der.to_vec());
+                true
+            }))
+        };
+        assert_eq!(
+            handshake_with_checks(record(&seen), record(&seen)),
+            (true, true, false)
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|der| spki_sha256(der).is_ok()));
+        assert_ne!(seen.first(), seen.last());
+
+        // The caller refuses the origin: neither side is established.
+        let (client, server, _) = handshake_with_checks(Some(Box::new(|_| false)), None);
+        assert!(!client);
+        assert!(!server);
+
+        // The origin refuses the caller: it never establishes and flags the peer.
+        let (client, server, flagged) = handshake_with_checks(None, Some(Box::new(|_| false)));
+        assert!(!client);
+        assert!(!server);
+        assert!(flagged);
+    }
+
     #[test]
     fn admission_spki_pinning_succeeds_for_matching_keys_and_rejects_mismatches() {
         let origin_id = make_self_signed_identity("origin-device");
@@ -1059,6 +1199,7 @@ mod tests {
             let mut client_cfg = build_admission_client_quic_config(
                 &caller_id,
                 origin_spki,
+                None,
                 b"tklink-test/1",
                 10_000,
                 4,
@@ -1070,6 +1211,7 @@ mod tests {
             let mut server_cfg = build_admission_server_quic_config(
                 &origin_id,
                 caller_spki,
+                None,
                 rejected.clone(),
                 &[b"tklink-test/1"],
                 10_000,
@@ -1149,6 +1291,7 @@ mod tests {
             let mut client_cfg = build_admission_client_quic_config(
                 &attacker_id,
                 origin_spki,
+                None,
                 b"tklink-test/1",
                 10_000,
                 4,
@@ -1160,6 +1303,7 @@ mod tests {
             let mut server_cfg = build_admission_server_quic_config(
                 &origin_id,
                 caller_spki,
+                None,
                 rejected.clone(),
                 &[b"tklink-test/1"],
                 10_000,
@@ -1243,6 +1387,7 @@ mod tests {
             let mut client_cfg = build_admission_client_quic_config(
                 &caller_id,
                 origin_spki,
+                None,
                 b"tklink-test/1",
                 10_000,
                 4,
@@ -1254,6 +1399,7 @@ mod tests {
             let mut server_cfg = build_admission_server_quic_config(
                 &attacker_id, // wrong server key!
                 caller_spki,
+                None,
                 rejected,
                 &[b"tklink-test/1"],
                 10_000,
@@ -1377,6 +1523,7 @@ mod tests {
             let mut client_cfg = build_admission_client_quic_config(
                 presented,
                 origin_spki,
+                None,
                 b"h3",
                 10_000,
                 4,
@@ -1387,6 +1534,7 @@ mod tests {
             let mut server_cfg = build_admission_server_quic_config(
                 &origin_id,
                 control_server_spki,
+                None,
                 rejected.clone(),
                 &[b"h3"],
                 10_000,

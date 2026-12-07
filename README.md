@@ -82,6 +82,11 @@ native QUIC / HTTP/3 devices relay (`devices.<base>`, specified in
     (falling back cleanly to a full handshake if the broker declines resumption on a retired key),
     and never enables 0-RTT early data. E2E peer `authorizer` callbacks and caller key checks apply
     strictly to `SessionMode::PeerE2e`.
+  * `DeviceConfig::handshake_verifier` is an optional check inside every peer E2E inner TLS
+    handshake, on both the caller and the origin side, after the peer's key has matched the
+    broker's pin. It is shown the peer's leaf certificate, the admission and service, and on
+    the origin the caller's `AuthContext`; returning `false` fails the handshake (the dial
+    errors, the origin surfaces no session). It runs on the driver thread and must not block.
   * `DeviceEndpoint::accept_notice_timeout(timeout)` surfaces ordered
     `AdmissionNotice::{InviteRedeemed, OAuthAuthorized, Admitted, Cancelled, Unknown}` notices.
     `InviteRedeemed` carries the service, the grant request ID and `invite`, the same object
@@ -130,6 +135,7 @@ let device = DeviceEndpoint::connect(DeviceConfig {
     serving_identity: None,
     inner_alpns: vec![b"my-app/1".to_vec()],
     authorizer: None,
+        handshake_verifier: None,
     max_pending_attempts: 64,
     max_sessions: 256,
     timeouts: DeviceTimeouts::default(),

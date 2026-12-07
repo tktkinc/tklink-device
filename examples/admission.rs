@@ -117,6 +117,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         serving_identity: None,
         inner_alpns: vec![alpn_bytes.clone()],
         authorizer: None,
+        handshake_verifier: None,
         max_pending_attempts: 64,
         max_sessions: 256,
         timeouts: DeviceTimeouts::default(),
