@@ -2,7 +2,7 @@
 //! OAuth HTTP/3 gateway sessions (`ListenerKind::HttpGatewayH3`).
 //!
 //! Each accepted [`H3OriginRequest`] surfaces parsed HTTP/3 headers, the
-//! broker-verified [`AuthContext`] (including authoritative `service_grant_id`,
+//! broker-verified [`AuthContext`] (including authoritative `membership_id`,
 //! gateway transport peer context, and standard RFC 7662 / RFC 8707 OAuth claims),
 //! bounded streaming request body reads, prompt-flushing response writes, and
 //! immediate stream cancellation visibility.
@@ -299,9 +299,9 @@ impl H3OriginRequest {
         &self.auth_context
     }
 
-    /// Authoritative Tk Link service grant ID (`request_id`) authorizing this request.
-    pub fn service_grant_id(&self) -> &str {
-        &self.auth_context.service_grant_id
+    /// The membership of the service (`membership_id`) authorizing this request.
+    pub fn membership_id(&self) -> &str {
+        &self.auth_context.membership_id
     }
 
     /// Verified leaf X.509 certificate DER presented by the Tk Link gateway on the underlying

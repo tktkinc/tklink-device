@@ -19,17 +19,17 @@
 //!   ([`ListenerKind::HttpGatewayH3`], `ALPN "h3"`).
 //! * **Control & consent notices**: [`DeviceEndpoint::accept_notice_timeout`] yields ordered
 //!   [`AdmissionNotice::OAuthAuthorized`], [`AdmissionNotice::Admitted`], and
-//!   [`AdmissionNotice::Cancelled`] events, each carrying the authoritative `service_grant_id`
+//!   [`AdmissionNotice::Cancelled`] events, each carrying the authoritative `membership_id`
 //!   and layered [`AuthContext`]. [`AdmissionNotice::InviteRedeemed`] carries the committed
 //!   invitation-to-grant mapping and the redeemer and grantee identities.
 //! * **Per-request & per-stream context**:
 //!   * On [`ListenerKind::HttpGatewayH3`] sessions, [`AdmissionSession::accept_h3_request`] /
 //!     [`AdmissionSession::accept_h3_request_timeout`] returns streaming [`H3OriginRequest`]
-//!     handles exposing [`H3OriginRequest::service_grant_id`] and
+//!     handles exposing [`H3OriginRequest::membership_id`] and
 //!     [`H3OriginRequest::auth_context`] (layered `transport_peer` + standard RFC 7662 / RFC 8707
 //!     `oauth` claims) alongside readable/writable streaming HTTP bodies.
 //!   * On [`ListenerKind::PeerE2eQuic`] sessions, [`AdmissionSession::accept_stream`] returns
-//!     [`RelayStream`] handles exposing [`RelayStream::service_grant_id`] and
+//!     [`RelayStream`] handles exposing [`RelayStream::membership_id`] and
 //!     [`RelayStream::auth_context`] at delivery without modifying opaque stream bytes.
 //!
 //! See `examples/oauth_http_origin.rs` for a complete runnable origin example.

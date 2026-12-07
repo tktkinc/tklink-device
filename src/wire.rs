@@ -778,7 +778,7 @@ pub enum ListenerKind {
     HttpGatewayH3,
 }
 
-/// Enforced authentication method on a Tk Link service grant.
+/// Enforced authentication method on a service membership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthMethod {
@@ -853,16 +853,16 @@ pub struct OAuthAuthContext {
 /// Verified broker-authoritative layered authentication context carried on every admission
 /// notice, attempt authorization, HTTP/3 request, and origin native stream.
 ///
-/// Tk Link's `service_grant_id` envelope metadata is kept strictly separate from the standard
+/// Tk Link's `membership_id` envelope metadata is kept strictly separate from the standard
 /// RFC 7662 / RFC 8707 `oauth` object, and the certificate-authenticated `transport_peer` layer
 /// is kept distinct from end-user OAuth identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthContext {
     /// Target Tk Link service UUID.
     pub service: String,
-    /// Authoritative Tk Link service grant ID (the grant management API's `request_id`).
-    pub service_grant_id: String,
-    /// Enforced authentication method on the service grant (`Mtls` or `Oauth`).
+    /// The caller's membership of the service (`membership_id`).
+    pub membership_id: String,
+    /// Enforced authentication method on the membership (`Mtls` or `Oauth`).
     pub auth_method: AuthMethod,
     /// Authenticated caller subject kind (`Principal`, `Service`, or `OauthUser`).
     pub subject_kind: SubjectKind,
@@ -875,6 +875,14 @@ pub struct AuthContext {
     /// when the principal has no owner), and the signed-in user (the OAuth `sub`) for `Oauth`.
     #[serde(default)]
     pub user_id: Option<String>,
+    /// The caller's registered principal (`None` for `Oauth`, where no principal certificate
+    /// reaches the origin).
+    #[serde(default)]
+    pub principal_id: Option<String>,
+    /// 64-char lowercase hex SHA-256 of the caller principal's public key (DER SPKI): the key
+    /// the inner handshake is pinned to. `None` for `Oauth`.
+    #[serde(default)]
+    pub principal_key: Option<String>,
     /// Standard RFC 7662 / RFC 8707 OAuth context (`Some` when `auth_method == Oauth`; `None` for `Mtls`).
     #[serde(default)]
     pub oauth: Option<OAuthAuthContext>,
@@ -1124,8 +1132,8 @@ pub struct AdmittedNotice {
     pub hostname: String,
     /// Target service UUID.
     pub service_id: String,
-    /// Authoritative Tk Link service grant ID (`request_id` from grant management API).
-    pub service_grant_id: String,
+    /// The caller's membership of the service (`membership_id`).
+    pub membership_id: String,
     /// Owner principal UUID authenticated on the origin control connection.
     pub owner_principal_id: String,
     /// Expiration timestamp in Unix seconds.
@@ -1161,8 +1169,8 @@ pub struct DiscoveryObservedNotice {
     pub admission_id: String,
     /// Target service UUID.
     pub service_id: String,
-    /// Authoritative service grant ID when included.
-    pub service_grant_id: Option<String>,
+    /// The membership of the service, when included.
+    pub membership_id: Option<String>,
     /// Direction of the authenticated UDP ping that was received.
     pub direction: DiscoveryDirection,
     /// Role of the peer that received the ping and reported it.
@@ -1198,8 +1206,8 @@ pub struct CancelledNotice {
     pub admission_id: String,
     /// Target service UUID.
     pub service_id: String,
-    /// Authoritative Tk Link service grant ID (`request_id`) preserved before cleanup.
-    pub service_grant_id: String,
+    /// The membership of the service (`membership_id`) preserved before cleanup.
+    pub membership_id: String,
     /// Verified layered authentication context preserved before cleanup.
     pub auth_context: AuthContext,
     /// Cancellation reason (`"grant_revoked"`, `"oauth_grant_revoked"`, `"service_revoked"`,
@@ -1221,8 +1229,8 @@ pub struct OAuthAuthorizedNotice {
     pub seq: u64,
     /// Target service UUID.
     pub service_id: String,
-    /// Authoritative Tk Link service grant ID (`request_id`) that authorized the consent.
-    pub service_grant_id: String,
+    /// The membership of the service (`membership_id`) that authorized the consent.
+    pub membership_id: String,
     /// Unix timestamp in seconds when consent was committed.
     pub authorized_at: u64,
     /// Verified consent-time layered authentication context (`transport_peer == None`, standard `oauth` grant facts).
@@ -1264,7 +1272,7 @@ pub struct ServiceInviteItem {
     pub service: String,
     /// Exact grant request ID created or reused at redemption (`None` until redeemed).
     #[serde(default)]
-    pub service_grant_id: Option<String>,
+    pub membership_id: Option<String>,
     /// Every other field of the item (`label`, `description`, `access_mode`, `mcp_url`).
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -1278,7 +1286,7 @@ pub struct InviteRedeemedNotice {
     /// Service served by the receiving origin.
     pub service_id: String,
     /// Exact new or reused grant request ID for `service_id`, taken from `invite.services`.
-    pub service_grant_id: String,
+    pub membership_id: String,
     /// The redeemed invitation, in the same shape as the REST lookup. `services` holds only
     /// this notice's service.
     pub invite: ServiceInvite,
@@ -1361,7 +1369,7 @@ struct RawNoticeItem {
     hostname: Option<String>,
     service: String,
     #[serde(default)]
-    service_grant_id: Option<String>,
+    membership_id: Option<String>,
     owner_principal_id: Option<String>,
     expires_at: Option<u64>,
     authorized_at: Option<u64>,
@@ -1474,11 +1482,11 @@ fn parse_known_notice(
                         "admitted notice hostname {hostname:?} disagrees with admission_id {admission_id}"
                     )));
                 }
-                let service_grant_id =
-                    item.service_grant_id
+                let membership_id =
+                    item.membership_id
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| {
-                            Error::Protocol("missing service_grant_id in admitted notice".into())
+                            Error::Protocol("missing membership_id in admitted notice".into())
                         })?;
                 let owner_principal_id = item
                     .owner_principal_id
@@ -1518,7 +1526,7 @@ fn parse_known_notice(
                         session_mode,
                         listener_kind,
                         &service_id,
-                        &service_grant_id,
+                        &membership_id,
                         subject_kind,
                         subject_id,
                         &peer_spki,
@@ -1558,7 +1566,7 @@ fn parse_known_notice(
                     admission_id,
                     hostname,
                     service_id,
-                    service_grant_id,
+                    membership_id,
                     owner_principal_id,
                     expires_at,
                     subject,
@@ -1576,21 +1584,21 @@ fn parse_known_notice(
                     Error::Protocol("missing admission_id in cancelled notice".into())
                 })?;
                 let admission_id = normalize_admission_id(raw_adm_id)?;
-                let service_grant_id =
-                    item.service_grant_id
+                let membership_id =
+                    item.membership_id
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| {
-                            Error::Protocol("missing service_grant_id in cancelled notice".into())
+                            Error::Protocol("missing membership_id in cancelled notice".into())
                         })?;
                 let auth_context = item.auth_context.ok_or_else(|| {
                     Error::Protocol("missing auth_context in cancelled notice".into())
                 })?;
-                validate_auth_context_envelope(&auth_context, &service_id, &service_grant_id)?;
+                validate_auth_context_envelope(&auth_context, &service_id, &membership_id)?;
                 notices.push(AdmissionNotice::Cancelled(Box::new(CancelledNotice {
                     seq: item.seq,
                     admission_id,
                     service_id,
-                    service_grant_id,
+                    membership_id,
                     auth_context,
                     reason: item.reason.unwrap_or_else(|| "cancelled".into()),
                     extra: item.extra,
@@ -1618,12 +1626,12 @@ fn parse_known_notice(
                 }
                 // The broker narrows `services` to this notice's service; anything else is
                 // not a redemption of it.
-                let service_grant_id = match invite.services.as_slice() {
+                let membership_id = match invite.services.as_slice() {
                     [only]
                         if normalize_service_id(&only.service).ok().as_deref()
                             == Some(service_id.as_str()) =>
                     {
-                        only.service_grant_id.clone().filter(|s| !s.is_empty())
+                        only.membership_id.clone().filter(|s| !s.is_empty())
                     }
                     _ => None,
                 }
@@ -1636,19 +1644,19 @@ fn parse_known_notice(
                     InviteRedeemedNotice {
                         seq: item.seq,
                         service_id,
-                        service_grant_id,
+                        membership_id,
                         invite,
                         extra: item.extra,
                     },
                 )));
             }
             "oauth_authorized" => {
-                let service_grant_id =
-                    item.service_grant_id
+                let membership_id =
+                    item.membership_id
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| {
                             Error::Protocol(
-                                "missing service_grant_id in oauth_authorized notice".into(),
+                                "missing membership_id in oauth_authorized notice".into(),
                             )
                         })?;
                 let authorized_at = item.authorized_at.ok_or_else(|| {
@@ -1657,12 +1665,12 @@ fn parse_known_notice(
                 let auth_context = item.auth_context.ok_or_else(|| {
                     Error::Protocol("missing auth_context in oauth_authorized notice".into())
                 })?;
-                validate_oauth_authorized_context(&auth_context, &service_id, &service_grant_id)?;
+                validate_oauth_authorized_context(&auth_context, &service_id, &membership_id)?;
                 notices.push(AdmissionNotice::OAuthAuthorized(Box::new(
                     OAuthAuthorizedNotice {
                         seq: item.seq,
                         service_id,
-                        service_grant_id,
+                        membership_id,
                         authorized_at,
                         auth_context,
                         extra: item.extra,
@@ -1725,7 +1733,7 @@ fn parse_known_notice(
                     seq: item.seq,
                     admission_id,
                     service_id,
-                    service_grant_id: item.service_grant_id.filter(|s| !s.is_empty()),
+                    membership_id: item.membership_id.filter(|s| !s.is_empty()),
                     direction,
                     reporter_role,
                     sender_role,
@@ -1803,8 +1811,8 @@ pub struct AttemptAuthorization {
     pub hostname: String,
     /// Target service UUID.
     pub service_id: String,
-    /// Authoritative Tk Link service grant ID (`request_id`).
-    pub service_grant_id: String,
+    /// The membership of the service (`membership_id`).
+    pub membership_id: String,
     /// Owner principal UUID authenticated on the origin control connection.
     pub owner_principal_id: String,
     /// Admission expiry in Unix seconds.
@@ -1846,7 +1854,7 @@ struct RawAttemptAuthorization {
     admission_id: String,
     hostname: String,
     service: String,
-    service_grant_id: String,
+    membership_id: String,
     owner_principal_id: String,
     expires_at: u64,
     subject_kind: SubjectKind,
@@ -1913,9 +1921,9 @@ pub fn parse_attempt_authorization(
             raw.service
         ))
     })?;
-    if raw.service_grant_id.is_empty() {
+    if raw.membership_id.is_empty() {
         return Err(Error::Protocol(
-            "missing service_grant_id in attempt_authorized".into(),
+            "missing membership_id in attempt_authorized".into(),
         ));
     }
     let peer_spki = parse_spki_sha256_hex(&raw.peer_spki)?;
@@ -1928,7 +1936,7 @@ pub fn parse_attempt_authorization(
         session_mode,
         listener_kind,
         &service_id,
-        &raw.service_grant_id,
+        &raw.membership_id,
         raw.subject_kind,
         raw.subject_id,
         &peer_spki,
@@ -1946,7 +1954,7 @@ pub fn parse_attempt_authorization(
         admission_id,
         hostname,
         service_id,
-        service_grant_id: raw.service_grant_id,
+        membership_id: raw.membership_id,
         owner_principal_id: raw.owner_principal_id,
         expires_at: raw.expires_at,
         subject,
@@ -2037,16 +2045,16 @@ fn parse_supplied_cids(raw_cids: Vec<RawCid>) -> Result<Vec<SuppliedCid>> {
 fn validate_auth_context_envelope(
     ctx: &AuthContext,
     expected_service: &str,
-    expected_service_grant_id: &str,
+    expected_membership_id: &str,
 ) -> Result<()> {
     if !ctx.service.eq_ignore_ascii_case(expected_service) {
         return Err(Error::Protocol(
             "auth_context.service disagrees with notice service".into(),
         ));
     }
-    if ctx.service_grant_id != expected_service_grant_id || ctx.service_grant_id.is_empty() {
+    if ctx.membership_id != expected_membership_id || ctx.membership_id.is_empty() {
         return Err(Error::Protocol(
-            "auth_context.service_grant_id disagrees with notice service_grant_id".into(),
+            "auth_context.membership_id disagrees with notice membership_id".into(),
         ));
     }
     if ctx.subject_id.is_empty() {
@@ -2112,9 +2120,9 @@ fn validate_auth_context_envelope(
 fn validate_oauth_authorized_context(
     ctx: &AuthContext,
     expected_service: &str,
-    expected_service_grant_id: &str,
+    expected_membership_id: &str,
 ) -> Result<()> {
-    validate_auth_context_envelope(ctx, expected_service, expected_service_grant_id)?;
+    validate_auth_context_envelope(ctx, expected_service, expected_membership_id)?;
     if ctx.auth_method != AuthMethod::Oauth || ctx.transport_peer.is_some() {
         return Err(Error::Protocol(
             "oauth_authorized notice must have auth_method=oauth and no transport_peer".into(),
@@ -2137,7 +2145,7 @@ fn validate_subject_tlv_and_context(
     session_mode: SessionMode,
     listener_kind: ListenerKind,
     expected_service: &str,
-    expected_service_grant_id: &str,
+    expected_membership_id: &str,
     subject_kind: SubjectKind,
     subject_id: String,
     expected_peer_spki: &[u8; 32],
@@ -2145,7 +2153,7 @@ fn validate_subject_tlv_and_context(
     auth_context: AuthContext,
     identity_b64: &str,
 ) -> Result<(Vec<u8>, CallerIdentity, AdmissionSubject, AuthContext)> {
-    validate_auth_context_envelope(&auth_context, expected_service, expected_service_grant_id)?;
+    validate_auth_context_envelope(&auth_context, expected_service, expected_membership_id)?;
     if auth_context.subject_kind != subject_kind || auth_context.subject_id != subject_id {
         return Err(Error::Protocol(
             "auth_context subject disagrees with top-level subject".into(),
@@ -2448,7 +2456,7 @@ mod tests {
         let tlv_b64 = STANDARD.encode(&tlv);
         let mtls_ctx = serde_json::json!({
             "service": svc,
-            "service_grant_id": sg_id,
+            "membership_id": sg_id,
             "auth_method": "mtls",
             "subject_kind": "principal",
             "subject_id": caller,
@@ -2468,7 +2476,7 @@ mod tests {
                     "admission_id": adm_id,
                     "hostname": format!("{adm_id}.relay.tktk.link"),
                     "service": svc,
-                    "service_grant_id": sg_id,
+                    "membership_id": sg_id,
                     "owner_principal_id": owner,
                     "expires_at": 1_765_000_300u64,
                     "subject_kind": "principal",
@@ -2484,7 +2492,7 @@ mod tests {
                     "type": "cancelled",
                     "admission_id": adm_id,
                     "service": svc,
-                    "service_grant_id": sg_id,
+                    "membership_id": sg_id,
                     "auth_context": mtls_ctx,
                     "reason": "grant_revoked"
                 }
@@ -2503,7 +2511,7 @@ mod tests {
                     "admission_id": adm_id,
                     "hostname": format!("{adm_id}.relay.tktk.link"),
                     "service": svc,
-                    "service_grant_id": sg_id,
+                    "membership_id": sg_id,
                     "owner_principal_id": owner,
                     "expires_at": 1_765_000_300u64,
                     "subject_kind": "principal",
@@ -2528,7 +2536,7 @@ mod tests {
             "admission_id": adm_id,
             "hostname": format!("{adm_id}.relay.tktk.link"),
             "service": svc,
-            "service_grant_id": sg_id,
+            "membership_id": sg_id,
             "owner_principal_id": owner,
             "expires_at": 1_765_000_300u64,
             "subject_kind": "principal",
@@ -2551,8 +2559,8 @@ mod tests {
             AdmissionPath::Direct,
         )
         .unwrap();
-        assert_eq!(auth.service_grant_id, sg_id);
-        assert_eq!(auth.auth_context.service_grant_id, sg_id);
+        assert_eq!(auth.membership_id, sg_id);
+        assert_eq!(auth.auth_context.membership_id, sg_id);
         assert_eq!(auth.cids.len(), 1);
         assert_eq!(auth.flow, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
@@ -2569,7 +2577,7 @@ mod tests {
                 "accepted_at": "2026-12-07T00:00:00Z", "redeemer_user_id": "parent",
                 "grantee_id": "child", "principal_id": null,
                 "services": [{
-                    "service": service, "service_grant_id": "grant", "label": "Printer",
+                    "service": service, "membership_id": "grant", "label": "Printer",
                     "description": "d", "access_mode": "rw", "mcp_url": null
                 }]
             }
@@ -2581,7 +2589,7 @@ mod tests {
         }
         .unwrap();
         assert_eq!(
-            (n.seq, n.service_id.as_str(), n.service_grant_id.as_str()),
+            (n.seq, n.service_id.as_str(), n.membership_id.as_str()),
             (7, service, "grant")
         );
         assert_eq!(
@@ -2609,7 +2617,7 @@ mod tests {
         for (pointer, bad) in [
             ("/notices/0/invite/grantee_id", serde_json::Value::Null),
             (
-                "/notices/0/invite/services/0/service_grant_id",
+                "/notices/0/invite/services/0/membership_id",
                 serde_json::Value::Null,
             ),
             (
@@ -2682,14 +2690,14 @@ mod tests {
                     "seq": 4,
                     "type": "oauth_authorized",
                     "service": svc,
-                    "service_grant_id": sg_id,
+                    "membership_id": sg_id,
                     "auth_method": "oauth",
                     "subject_kind": "oauth_user",
                     "subject_id": user,
                     "authorized_at": 1_765_000_000u64,
                     "auth_context": {
                         "service": svc,
-                        "service_grant_id": sg_id,
+                        "membership_id": sg_id,
                         "auth_method": "oauth",
                         "subject_kind": "oauth_user",
                         "subject_id": user,
@@ -2713,7 +2721,7 @@ mod tests {
                     "admission_id": adm_id,
                     "hostname": format!("{adm_id}.relay.tktk.link"),
                     "service": svc,
-                    "service_grant_id": sg_id,
+                    "membership_id": sg_id,
                     "owner_principal_id": owner,
                     "expires_at": 1_765_000_300u64,
                     "subject_kind": "oauth_user",
@@ -2722,7 +2730,7 @@ mod tests {
                     "caller": {"principal_id": null, "acting_service_id": null},
                     "auth_context": {
                         "service": svc,
-                        "service_grant_id": sg_id,
+                        "membership_id": sg_id,
                         "auth_method": "oauth",
                         "subject_kind": "oauth_user",
                         "subject_id": user,
@@ -2755,7 +2763,7 @@ mod tests {
         assert!(matches!(
             &batch.notices[0],
             AdmissionNotice::OAuthAuthorized(n)
-                if n.service_grant_id == sg_id
+                if n.membership_id == sg_id
                     && n.auth_context.transport_peer.is_none()
                     && n.auth_context.oauth.as_ref().map(|o| (o.iss.as_str(), o.sub.as_str(), o.client_id.as_str(), o.active))
                         == Some((issuer, user, client_id, None))
@@ -2766,8 +2774,8 @@ mod tests {
                 if n.session_mode == SessionMode::GatewayHttpOAuth
                     && n.listener_kind == ListenerKind::HttpGatewayH3
                     && n.protocol.as_deref() == Some("h3")
-                    && n.service_grant_id == sg_id
-                    && n.auth_context.service_grant_id == sg_id
+                    && n.membership_id == sg_id
+                    && n.auth_context.membership_id == sg_id
                     && n.auth_context.transport_peer.as_ref().map(|p| p.role) == Some(TransportPeerRole::Gateway)
                     && n.subject.kind == SubjectKind::OauthUser
                     && n.subject.id == user
@@ -2875,7 +2883,7 @@ mod tests {
         let tlv_b64 = STANDARD.encode(&tlv);
         let mtls_ctx = serde_json::json!({
             "service": svc,
-            "service_grant_id": sg_id,
+            "membership_id": sg_id,
             "auth_method": "mtls",
             "subject_kind": "principal",
             "subject_id": caller,
@@ -2895,7 +2903,7 @@ mod tests {
                     "admission_id": adm_id,
                     "hostname": format!("{adm_id}.relay.tktk.link"),
                     "service": svc,
-                    "service_grant_id": sg_id,
+                    "membership_id": sg_id,
                     "owner_principal_id": owner,
                     "expires_at": 1_765_000_300u64,
                     "subject_kind": "principal",
@@ -2912,7 +2920,7 @@ mod tests {
                     "type": "discovery_observed",
                     "admission_id": adm_id,
                     "service": svc,
-                    "service_grant_id": sg_id,
+                    "membership_id": sg_id,
                     "direction": "caller_to_origin",
                     "reporter_role": "origin",
                     "sender_role": "caller",
@@ -2947,7 +2955,7 @@ mod tests {
                 "type": "discovery_observed",
                 "admission_id": adm_id,
                 "service": svc,
-                "service_grant_id": sg_id,
+                "membership_id": sg_id,
                 "direction": "caller_to_origin",
                 "reporter_role": "caller",
                 "sender_role": "origin",
@@ -2971,7 +2979,7 @@ mod tests {
                 "admission_id": adm_id,
                 "hostname": format!("{adm_id}.relay.tktk.link"),
                 "service": svc,
-                "service_grant_id": sg_id,
+                "membership_id": sg_id,
                 "owner_principal_id": owner,
                 "expires_at": 1_765_000_300u64,
                 "subject_kind": "oauth_user",
@@ -2980,7 +2988,7 @@ mod tests {
                 "caller": {"principal_id": null, "acting_service_id": null},
                 "auth_context": {
                     "service": svc,
-                    "service_grant_id": sg_id,
+                    "membership_id": sg_id,
                     "auth_method": "oauth",
                     "subject_kind": "oauth_user",
                     "subject_id": "user-1",
@@ -3026,17 +3034,21 @@ mod tests {
     fn auth_context_carries_the_user_and_keeps_facts_this_sdk_does_not_know() {
         let ctx: AuthContext = serde_json::from_value(serde_json::json!({
             "service": "11111111-1111-4111-8111-111111111111",
-            "service_grant_id": "grant-1",
+            "membership_id": "grant-1",
             "auth_method": "mtls",
             "subject_kind": "principal",
             "subject_id": "p1",
             "user_id": "u1",
+            "principal_id": "p1",
+            "principal_key": "ab",
             "device_attestation": {"kind": "app_attest"},
             "transport_peer": null,
             "oauth": null
         }))
         .unwrap();
         assert_eq!(ctx.user_id.as_deref(), Some("u1"));
+        assert_eq!(ctx.principal_id.as_deref(), Some("p1"));
+        assert_eq!(ctx.principal_key.as_deref(), Some("ab"));
         assert_eq!(
             ctx.extra.get("device_attestation"),
             Some(&serde_json::json!({"kind": "app_attest"}))
@@ -3046,7 +3058,7 @@ mod tests {
         // A principal with no owner: the broker sends null, and an older broker omits the key.
         for explicit_null in [true, false] {
             let mut raw = serde_json::json!({
-                "service": "s", "service_grant_id": "g", "auth_method": "mtls",
+                "service": "s", "membership_id": "g", "auth_method": "mtls",
                 "subject_kind": "principal", "subject_id": "p1"
             });
             if explicit_null {
@@ -3072,7 +3084,7 @@ mod tests {
                         "id": "inv", "scope": "user", "redeemer_user_id": "u", "grantee_id": "u",
                         "services": [{
                             "service": "11111111-1111-4111-8111-111111111111",
-                            "service_grant_id": "g"
+                            "membership_id": "g"
                         }]
                     },
                     "label": "new field"

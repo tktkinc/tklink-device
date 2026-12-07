@@ -399,8 +399,8 @@ pub struct AdmissionSessionInfo {
     pub hostname: String,
     /// Target service UUID.
     pub service_id: String,
-    /// Authoritative Tk Link service grant ID (`request_id`, present on origin sessions).
-    pub service_grant_id: Option<String>,
+    /// The caller's membership of the service (present on origin sessions).
+    pub membership_id: Option<String>,
     /// Transport path used by this connection (`Direct` or `Relay`).
     pub path: AdmissionPath,
     /// Unique per-QUIC-attempt reference identifier.
@@ -1331,7 +1331,7 @@ impl DeviceEndpoint {
     /// that service's notices on the control stream.
     ///
     /// Registered services accept both peer E2E native QUIC admissions and OAuth HTTP/3 gateway
-    /// sessions (authorized per service grant by the broker) with no separate origin opt-in.
+    /// sessions (authorized per membership by the broker) with no separate origin opt-in.
     pub fn serve_service(&self, service_id: &str) -> Result<AdmissionRegistration> {
         let service_id = normalize_service_id(service_id)?;
         let (tx, rx) = mpsc::sync_channel(1);
@@ -1355,7 +1355,7 @@ impl DeviceEndpoint {
     ///
     /// Gateway-terminated HTTP/3 requests (`ListenerKind::HttpGatewayH3`) across all admitted
     /// gateway sessions for `service_id` are delivered directly to the returned
-    /// [`H3ServiceListener`] with trusted per-request [`AuthContext`] and `service_grant_id`,
+    /// [`H3ServiceListener`] with trusted per-request [`AuthContext`] and `membership_id`,
     /// while peer E2E QUIC sessions (`ListenerKind::PeerE2eQuic`) continue to be delivered
     /// concurrently via [`Self::accept_session`].
     pub fn listen_http3(&self, service_id: &str) -> Result<H3ServiceListener> {
@@ -5084,7 +5084,7 @@ impl DeviceDriver {
                             admission_id: sess.admission.admission_id.clone(),
                             hostname: sess.admission.hostname.clone(),
                             service_id: sess.admission.service_id.clone(),
-                            service_grant_id: None,
+                            membership_id: None,
                             path: sess.path,
                             connection_ref: make_connection_ref(
                                 sess.path,
@@ -5595,7 +5595,7 @@ impl DeviceDriver {
         }
         if let Some(notice) = self.known_admissions.get(&auth.admission_id) {
             if notice.service_id != auth.service_id
-                || notice.service_grant_id != auth.service_grant_id
+                || notice.membership_id != auth.membership_id
                 || notice.auth_context != auth.auth_context
                 || notice.listener_kind != auth.listener_kind
                 || !constant_time_eq_32(&notice.peer_spki, &auth.peer_spki)
@@ -5900,7 +5900,7 @@ impl DeviceDriver {
                         admission_id: sess.auth.admission_id.clone(),
                         hostname: sess.auth.hostname.clone(),
                         service_id: sess.auth.service_id.clone(),
-                        service_grant_id: Some(sess.auth.service_grant_id.clone()),
+                        membership_id: Some(sess.auth.membership_id.clone()),
                         path: sess.auth.path,
                         connection_ref: sess.auth.connection_ref.clone(),
                         peer_addr: sess.auth.client_addr,

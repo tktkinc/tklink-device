@@ -58,18 +58,18 @@ native QUIC / HTTP/3 devices relay (`devices.<base>`, specified in
     `serve_service(id)` call.
   * Exposes authenticated subjects (`AdmissionSubject`: `Principal`, acting `Service`, or
     `OauthUser`) and broker-verified layered [`AuthContext`] (including authoritative
-    `service_grant_id`) derived solely from `devices.<base>` control.
+    `membership_id`) derived solely from `devices.<base>` control.
 * **Concurrent OAuth HTTP/3 Gateway + Peer E2E Dual-Accept (`listen_http3` + `accept_session`)**:
   * One `DeviceEndpoint`, one bound UDP socket, one `service_id`, and one ordinary
     `serve_service(service_id)` registration concurrently accept **both**:
     1. Gateway-terminated OAuth HTTP/3 requests (`ListenerKind::HttpGatewayH3`) surfaced directly
        via `DeviceEndpoint::listen_http3(service_id) -> Result<H3ServiceListener>` with
-       `H3OriginRequest` (`method`, `path`, `headers`, `service_grant_id`, `auth_context`,
+       `H3OriginRequest` (`method`, `path`, `headers`, `membership_id`, `auth_context`,
        `gateway_cert_der`, streaming `read_body`, `send_response_headers`, `write_body`, `finish`,
        `reset`, `is_cancelled`); and
     2. Peer E2E QUIC connections (`ListenerKind::PeerE2eQuic`) surfaced via
        `DeviceEndpoint::accept_session()` / `accept_session_timeout()`, with `RelayStream`
-       carrying `service_grant_id()` and `auth_context()` without altering opaque stream bytes.
+       carrying `membership_id()` and `auth_context()` without altering opaque stream bytes.
   * Dispatched strictly by trusted broker-authenticated `session_mode` / `listener_kind`, even
     when both negotiate `h3` ALPN.
   * **Control-server SPKI binding & TLS 1.3 resumption**: `DeviceEndpoint` independently records
@@ -179,9 +179,9 @@ curl --cert origin.pem --key origin-key.pem \
 
 The `201` response carries `invite_id` and, once, `invite_token`. That token is the code. Build the link yourself: any URL your origin serves, with `_invite=<code>` in the query, for example `https://<service>.http.<base>/mcp?_invite=<code>`. Hand that over.
 
-`listen_http3` receives requests for that URL like any other, with the path and query untouched, so `H3OriginRequest::path()` carries `_invite=<code>` on every request the client sends to it and the origin can tell which invite a caller came through. The first time the person's client asks for the URL, Tk Link answers `401` with metadata whose `resource` is that same URL, the client starts OAuth for it, and their sign-in and consent redeem the invite. The grant is written `allowed` with `["mtls", "oauth"]`, so there is nothing for the origin to approve or enable, and the request that follows reaches the origin with that `service_grant_id`.
+`listen_http3` receives requests for that URL like any other, with the path and query untouched, so `H3OriginRequest::path()` carries `_invite=<code>` on every request the client sends to it and the origin can tell which invite a caller came through. The first time the person's client asks for the URL, Tk Link answers `401` with metadata whose `resource` is that same URL, the client starts OAuth for it, and their sign-in and consent redeem the invite. The grant is written `allowed` with `["mtls", "oauth"]`, so there is nothing for the origin to approve or enable, and the request that follows reaches the origin with that `membership_id`.
 
-A connected origin receives `AdmissionNotice::InviteRedeemed` (invite ID, redeeming user, grant ID) and then `OAuthAuthorized`. Notices are live only, so an origin that was offline when the person signed in looks the invite up by ID (`GET /v1/service-invites/<invite_id>`) and still receives their first request once it serves.
+A connected origin receives `AdmissionNotice::InviteRedeemed` (invite ID, redeeming user, membership ID) and then `OAuthAuthorized`. Notices are live only, so an origin that was offline when the person signed in looks the invite up by ID (`GET /v1/service-invites/<invite_id>`) and still receives their first request once it serves.
 
 The invite is single use and expires after seven days. A URL that carries it belongs to the account that redeemed it: its second client signs in there with plain OAuth, and any other account is refused (`403 invite_mismatch` on requests) even with its own access to the service. An invite that has expired, was revoked, or was used by someone else stops the sign-in with an error page and writes no grant. A client that drops the query when it names the service signs in without the invite: it gets a token only if the person already holds the grant, the invite stays unused, and its requests to the invite URL are still refused.
 

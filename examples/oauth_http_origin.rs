@@ -4,10 +4,10 @@
 //!
 //! 1. Service-scoped HTTP/3 request listener (`endpoint.listen_http3(&service_id)?`) handling
 //!    gateway-terminated OAuth HTTP/3 requests (`H3OriginRequest`) with per-request
-//!    `service_grant_id` + layered `AuthContext` and streaming bodies (no per-session accept loop
+//!    `membership_id` + layered `AuthContext` and streaming bodies (no per-session accept loop
 //!    and no app TLS layer to implement).
 //! 2. Concurrent peer E2E mTLS QUIC sessions (`endpoint.accept_session()?`) on the exact same
-//!    service and device transport, preserving `service_grant_id` + `AuthContext` on every `RelayStream`
+//!    service and device transport, preserving `membership_id` + `AuthContext` on every `RelayStream`
 //!    without touching opaque stream bytes.
 //! 3. Ordered control/consent notices (`endpoint.accept_notice_timeout(...)`) for
 //!    `OAuthAuthorized`, `Admitted`, and `Cancelled` events.
@@ -44,7 +44,7 @@ fn handle_http_request(mut req: H3OriginRequest) {
     let payload = serde_json::json!({
         "method": req.method(),
         "path": req.path(),
-        "service_grant_id": req.service_grant_id(),
+        "membership_id": req.membership_id(),
         "auth_context": auth,
         "echo_body": String::from_utf8_lossy(&body),
     });
@@ -60,13 +60,13 @@ fn handle_http_request(mut req: H3OriginRequest) {
 
 fn handle_peer_e2e_session(session: AdmissionSession) {
     while let Ok(Some(mut stream)) = session.accept_stream() {
-        let grant_id = stream.service_grant_id().unwrap_or("<none>").to_owned();
+        let membership_id = stream.membership_id().unwrap_or("<none>").to_owned();
         let mut buf = Vec::new();
         if stream.read_to_end(&mut buf).is_ok() {
             eprintln!(
-                "peer_e2e stream {} authorized by service_grant_id={} ({} bytes)",
+                "peer_e2e stream {} authorized by membership_id={} ({} bytes)",
                 stream.id(),
-                grant_id,
+                membership_id,
                 buf.len()
             );
             let _ = stream.write_all(&buf);
@@ -123,9 +123,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match notices_ep.accept_notice_timeout(Duration::from_secs(30)) {
                 Ok(Some(AdmissionNotice::OAuthAuthorized(n))) => {
                     eprintln!(
-                        "notice[{}] oauth_authorized service_grant_id={} sub={:?} client_id={:?}",
+                        "notice[{}] oauth_authorized membership_id={} sub={:?} client_id={:?}",
                         n.seq,
-                        n.service_grant_id,
+                        n.membership_id,
                         n.auth_context.oauth.as_ref().map(|o| o.sub.as_str()),
                         n.auth_context.oauth.as_ref().map(|o| o.client_id.as_str()),
                     );
@@ -133,23 +133,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(Some(AdmissionNotice::InviteRedeemed(n))) => {
                     eprintln!(
                         "invite {} redeemed for service {} grant {}",
-                        n.invite.id, n.service_id, n.service_grant_id
+                        n.invite.id, n.service_id, n.membership_id
                     );
                 }
                 Ok(Some(AdmissionNotice::Admitted(n))) => {
                     eprintln!(
-                        "notice[{}] admitted mode={:?} service_grant_id={} subject={}:{}",
+                        "notice[{}] admitted mode={:?} membership_id={} subject={}:{}",
                         n.seq,
                         n.session_mode,
-                        n.service_grant_id,
+                        n.membership_id,
                         n.auth_context.subject_id,
                         n.admission_id
                     );
                 }
                 Ok(Some(AdmissionNotice::Cancelled(n))) => {
                     eprintln!(
-                        "notice[{}] cancelled admission={} service_grant_id={} reason={}",
-                        n.seq, n.admission_id, n.service_grant_id, n.reason
+                        "notice[{}] cancelled admission={} membership_id={} reason={}",
+                        n.seq, n.admission_id, n.membership_id, n.reason
                     );
                 }
                 Ok(Some(AdmissionNotice::Unknown(n))) => {

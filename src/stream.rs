@@ -349,11 +349,8 @@ impl std::fmt::Debug for RelayStream {
         f.debug_struct("RelayStream")
             .field("id", &self.inner.id)
             .field(
-                "service_grant_id",
-                &self
-                    .auth_context
-                    .as_ref()
-                    .map(|c| c.service_grant_id.as_str()),
+                "membership_id",
+                &self.auth_context.as_ref().map(|c| c.membership_id.as_str()),
             )
             .finish()
     }
@@ -388,11 +385,11 @@ impl RelayStream {
         self.auth_context.as_ref()
     }
 
-    /// Authoritative Tk Link service grant ID (`request_id`) authorizing this origin stream, if available.
-    pub fn service_grant_id(&self) -> Option<&str> {
+    /// The membership of the service (`membership_id`) authorizing this origin stream, if available.
+    pub fn membership_id(&self) -> Option<&str> {
         self.auth_context
             .as_ref()
-            .map(|ctx| ctx.service_grant_id.as_str())
+            .map(|ctx| ctx.membership_id.as_str())
     }
 
     /// Half-closes the write side of the stream by sending a QUIC `FIN` once queued bytes drain.
