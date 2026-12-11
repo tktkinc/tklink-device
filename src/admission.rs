@@ -167,9 +167,7 @@ const BG_DISCOVERY_BACKOFF_MAX_MS: u64 = 4_000;
 /// (`SessionMode::PeerE2e`) after receiving an authenticated [`AdmittedNotice`] from
 /// `devices.<base>` and before initiating a handshake response.
 ///
-/// Not invoked for gateway-terminated OAuth HTTP/3 admissions (`SessionMode::GatewayHttpOAuth`),
-/// where the Tk Link gateway itself is the authenticated transport peer and Tk Link has already
-/// authorized the end-user's OAuth token and per-grant `allowed_auth_methods`.
+/// Applies to every admitted transport peer, including the HTTP gateway.
 pub type AdmissionAuthorizer = Arc<dyn Fn(&AdmittedNotice) -> bool + Send + Sync>;
 
 /// The peer of an inner (device-to-device) handshake, as a [`HandshakeVerifier`] sees it.
@@ -205,8 +203,8 @@ pub struct HandshakePeer<'a> {
 /// times out. Either way a dial on this side returns [`Error::HandshakeRejected`] without
 /// retrying over the relay, and an origin never surfaces a session.
 ///
-/// It runs on the endpoint's driver thread and must not block. Not invoked for OAuth HTTP/3
-/// gateway sessions, whose transport peer is the Tk Link gateway.
+/// It runs on the endpoint's driver thread and must not block. Gateway handshakes
+/// expose the gateway certificate and the user's attested authorization context.
 pub type HandshakeVerifier = Arc<dyn Fn(&HandshakePeer<'_>) -> HandshakeVerdict + Send + Sync>;
 
 /// Remembers a verifier's refusal where the driver that owns the connection can see it.
@@ -280,7 +278,7 @@ pub struct DeviceConfig {
     /// `device_identity` (matching the broker's advertised `origin_spki`).
     pub serving_identity: Option<TlsIdentity>,
     /// Inner QUIC ALPN protocols accepted when serving peer E2E origin admission connections.
-    /// Defaults to `["h3"]` when empty; OAuth HTTP/3 gateway sessions always negotiate `"h3"`.
+    /// Defaults to `["h3"]` when empty. Use a separate ALPN for raw streams.
     pub inner_alpns: Vec<Vec<u8>>,
     /// Optional local origin-side policy hook checked against authenticated [`AdmittedNotice`].
     pub authorizer: Option<AdmissionAuthorizer>,
@@ -314,6 +312,14 @@ impl std::fmt::Debug for DeviceConfig {
 }
 
 impl DeviceConfig {
+    fn origin_alpns(&self) -> Vec<&[u8]> {
+        if self.inner_alpns.is_empty() {
+            vec![HTTP3_ALPN]
+        } else {
+            self.inner_alpns.iter().map(Vec::as_slice).collect()
+        }
+    }
+
     fn validate(&self) -> Result<String> {
         if !self.broker_addr.is_ipv4() {
             return Err(Error::InvalidConfig(
@@ -387,9 +393,9 @@ pub enum AdmissionRole {
 pub struct AdmissionSessionInfo {
     /// Whether this side is the caller or the origin.
     pub role: AdmissionRole,
-    /// Peer E2E QUIC vs OAuth HTTP/3 gateway session mode.
+    /// Admission mode reported by the broker. Current brokers use `PeerE2e`.
     pub session_mode: SessionMode,
-    /// Listener kind (`PeerE2eQuic` or `HttpGatewayH3`).
+    /// Listener metadata for compatibility with older brokers.
     pub listener_kind: ListenerKind,
     /// Explicit inner protocol when advertised (e.g. `Some("h3")` for gateway).
     pub protocol: Option<String>,
@@ -550,14 +556,8 @@ impl H3ServiceListenerShared {
     }
 }
 
-/// Service-scoped local listener receiving gateway-terminated HTTP/3 requests
-/// (`ListenerKind::HttpGatewayH3`) across all admitted gateway sessions for one
-/// registered service on an existing [`DeviceEndpoint`].
-///
-/// Purely local: uses the same UDP socket and ordinary [`DeviceEndpoint::serve_service`]
-/// registration with no extra ports, endpoints, or control-plane opt-ins. Ordinary peer E2E
-/// QUIC sessions ([`ListenerKind::PeerE2eQuic`]) continue to be delivered concurrently through
-/// [`DeviceEndpoint::accept_session`] without interference, even when both negotiate `h3` ALPN.
+/// Receives requests on admitted sessions negotiating `h3` for one service.
+/// Other protocols continue through [`DeviceEndpoint::accept_session`].
 pub struct H3ServiceListener {
     shared: Arc<H3ServiceListenerShared>,
     device: Arc<DeviceShared>,
@@ -579,7 +579,7 @@ impl H3ServiceListener {
     }
 
     /// Blocks until the next verified HTTP/3 request arrives for this service across any
-    /// admitted OAuth HTTP/3 gateway session. Returns `Ok(None)` when this listener is closed,
+    /// admitted HTTP/3 session. Returns `Ok(None)` when this listener is closed,
     /// the service is unserved, or the parent [`DeviceEndpoint`] closes.
     pub fn accept(&self) -> Result<Option<H3OriginRequest>> {
         let mut queue = lock_recover(&self.shared.queue);
@@ -1003,7 +1003,7 @@ impl AdmissionSession {
         }
     }
 
-    /// Waits for the next incoming HTTP/3 request on an `HttpGatewayH3` origin session.
+    /// Waits for the next incoming HTTP/3 request on an `h3` origin session.
     ///
     /// Returns `Ok(None)` when the session has closed.
     pub fn accept_h3_request(&self) -> Result<Option<H3OriginRequest>> {
@@ -1019,7 +1019,7 @@ impl AdmissionSession {
         }
     }
 
-    /// Waits up to `timeout` for the next incoming HTTP/3 request on an `HttpGatewayH3` session.
+    /// Waits up to `timeout` for the next incoming HTTP/3 request on an `h3` session.
     pub fn accept_h3_request_timeout(&self, timeout: Duration) -> Result<Option<H3OriginRequest>> {
         let deadline = Instant::now() + timeout;
         let mut queue = lock_recover(&self.shared.incoming_h3_requests);
@@ -1305,8 +1305,8 @@ impl DeviceEndpoint {
     /// Returns the SHA-256 SPKI fingerprint of the `devices.<base>` TLS server certificate
     /// independently authenticated on this endpoint's live control handshake.
     ///
-    /// Inbound OAuth HTTP/3 gateway sessions (`ListenerKind::HttpGatewayH3`) must prove possession
-    /// of this exact public key; an admission-announced `peer_spki` is treated strictly as a
+    /// Inbound OAuth gateway sessions must prove possession
+    /// of this exact public key; an admission-announced `gateway_spki` is treated strictly as a
     /// cross-check and never as an alternate trusted key.
     pub fn control_server_spki(&self) -> Option<[u8; 32]> {
         *lock_recover(&self.shared.control_server_spki)
@@ -1353,11 +1353,8 @@ impl DeviceEndpoint {
     /// `service_id` on this same [`DeviceEndpoint`] and UDP socket (no extra registration or
     /// network calls).
     ///
-    /// Gateway-terminated HTTP/3 requests (`ListenerKind::HttpGatewayH3`) across all admitted
-    /// gateway sessions for `service_id` are delivered directly to the returned
-    /// [`H3ServiceListener`] with trusted per-request [`AuthContext`] and `membership_id`,
-    /// while peer E2E QUIC sessions (`ListenerKind::PeerE2eQuic`) continue to be delivered
-    /// concurrently via [`Self::accept_session`].
+    /// Receives all negotiated HTTP/3 traffic for this service. Use the authenticated
+    /// request context to distinguish native callers from delegated OAuth users.
     pub fn listen_http3(&self, service_id: &str) -> Result<H3ServiceListener> {
         let service_id = normalize_service_id(service_id)?;
         let shared = self.shared.attach_h3_listener(&service_id)?;
@@ -3080,11 +3077,7 @@ impl DeviceDriver {
             return;
         }
 
-        let alpn_refs: Vec<&[u8]> = if self.config.inner_alpns.is_empty() {
-            vec![HTTP3_ALPN]
-        } else {
-            self.config.inner_alpns.iter().map(Vec::as_slice).collect()
-        };
+        let alpn_refs = self.config.origin_alpns();
         let Ok(probe_scid) = random_bytes::<LOCAL_CID_LEN>() else {
             return;
         };
@@ -3196,7 +3189,7 @@ impl DeviceDriver {
         // A raw datagram delivered by the relay carries the relay's UDP source.
         // The authenticated admission supplies the peer's address to the inner QUIC path.
         let raw_relay = held.path == AdmissionPath::Relay;
-        if raw_relay && notice.listener_kind == ListenerKind::PeerE2eQuic {
+        if raw_relay && notice.auth_context.auth_method == wire::AuthMethod::Mtls {
             let origin_id = self.local_device_id.map(u32::to_be_bytes);
             if held.initial_scid.first() != Some(&0xe1)
                 || held.initial_scid.get(5..9) != origin_id.as_ref().map(<[u8; 4]>::as_slice)
@@ -3207,10 +3200,10 @@ impl DeviceDriver {
         }
 
         // Gateway H3 sessions MUST match the exact TLS server SPKI authenticated on this live
-        // `devices.<base>` control connection; an announced `peer_spki` is a cross-check only.
+        // `devices.<base>` control connection; an announced `gateway_spki` is a cross-check only.
         if resolve_expected_origin_peer_spki(
-            notice.listener_kind,
-            notice.peer_spki,
+            notice.auth_context.auth_method,
+            notice.transport_spki,
             self.outer_server_spki,
         )
         .is_err()
@@ -3219,13 +3212,14 @@ impl DeviceDriver {
             return;
         }
 
-        if notice.session_mode == SessionMode::PeerE2e {
-            if let Some(auth) = self.config.authorizer.as_ref() {
-                if !auth(&notice) {
-                    self.held_attempts.remove(held_key);
-                    return;
-                }
-            }
+        if self
+            .config
+            .authorizer
+            .as_ref()
+            .is_some_and(|auth| !auth(&notice))
+        {
+            self.held_attempts.remove(held_key);
+            return;
         }
 
         // Dedup active attempts by (admission_id, connection_ref).
@@ -5598,7 +5592,10 @@ impl DeviceDriver {
                 || notice.membership_id != auth.membership_id
                 || notice.auth_context != auth.auth_context
                 || notice.listener_kind != auth.listener_kind
-                || !constant_time_eq_32(&notice.peer_spki, &auth.peer_spki)
+                || notice.peer_spki != auth.peer_spki
+                || notice.gateway_spki != auth.gateway_spki
+                || notice.protocol != auth.protocol
+                || notice.session_mode != auth.session_mode
             {
                 self.report_rejected_started(&auth, "notice_auth_mismatch");
                 return;
@@ -5606,8 +5603,8 @@ impl DeviceDriver {
         }
 
         let expected_peer_spki = match resolve_expected_origin_peer_spki(
-            auth.listener_kind,
-            auth.peer_spki,
+            auth.auth_context.auth_method,
+            auth.transport_spki,
             self.outer_server_spki,
         ) {
             Ok(spki) => spki,
@@ -5621,46 +5618,32 @@ impl DeviceDriver {
             self.report_rejected_started(&auth, "missing_cids");
             return;
         };
-        let alpn_refs: Vec<&[u8]> = match auth.listener_kind {
-            ListenerKind::HttpGatewayH3 => vec![HTTP3_ALPN],
-            ListenerKind::PeerE2eQuic => {
-                if self.config.inner_alpns.is_empty() {
-                    vec![HTTP3_ALPN]
-                } else {
-                    self.config.inner_alpns.iter().map(Vec::as_slice).collect()
-                }
-            }
-        };
+        let alpn_refs = self.config.origin_alpns();
         let peer_key_rejected = Arc::new(AtomicBool::new(false));
         let local_verdict = Arc::new(OnceLock::new());
         let idle_ms = self.config.timeouts.idle_timeout.as_millis() as u64;
-        let peer_check = self
-            .config
-            .handshake_verifier
-            .clone()
-            .filter(|_| auth.session_mode == SessionMode::PeerE2e)
-            .map(|verify| {
-                let admission_id = auth.admission_id.clone();
-                let service_id = auth.service_id.clone();
-                let auth_context = auth.auth_context.clone();
-                let (path, remote_addr) = (auth.path, auth.client_addr);
-                let local_verdict = local_verdict.clone();
-                Box::new(move |cert_der: &[u8], chain_der: &[Vec<u8>]| {
-                    record_refusal(
-                        &local_verdict,
-                        verify(&HandshakePeer {
-                            role: AdmissionRole::Origin,
-                            admission_id: &admission_id,
-                            service_id: &service_id,
-                            path,
-                            remote_addr,
-                            cert_der,
-                            chain_der,
-                            auth_context: Some(&auth_context),
-                        }),
-                    )
-                }) as PeerCertCheck
-            });
+        let peer_check = self.config.handshake_verifier.clone().map(|verify| {
+            let admission_id = auth.admission_id.clone();
+            let service_id = auth.service_id.clone();
+            let auth_context = auth.auth_context.clone();
+            let (path, remote_addr) = (auth.path, auth.client_addr);
+            let local_verdict = local_verdict.clone();
+            Box::new(move |cert_der: &[u8], chain_der: &[Vec<u8>]| {
+                record_refusal(
+                    &local_verdict,
+                    verify(&HandshakePeer {
+                        role: AdmissionRole::Origin,
+                        admission_id: &admission_id,
+                        service_id: &service_id,
+                        path,
+                        remote_addr,
+                        cert_der,
+                        chain_der,
+                        auth_context: Some(&auth_context),
+                    }),
+                )
+            }) as PeerCertCheck
+        });
         let Ok(mut server_cfg) = build_admission_server_quic_config(
             self.config.effective_serving_identity(),
             expected_peer_spki,
@@ -5870,8 +5853,8 @@ impl DeviceDriver {
                 if sess.state == OriginConnState::Handshaking {
                     // Defense-in-depth atomic peer SPKI check before reporting established or exposing app access.
                     let expected_spki = match resolve_expected_origin_peer_spki(
-                        sess.auth.listener_kind,
-                        sess.auth.peer_spki,
+                        sess.auth.auth_context.auth_method,
+                        sess.auth.transport_spki,
                         self.outer_server_spki,
                     ) {
                         Ok(spki) => spki,
@@ -5880,6 +5863,15 @@ impl DeviceDriver {
                             continue;
                         }
                     };
+                    if sess
+                        .auth
+                        .protocol
+                        .as_deref()
+                        .is_some_and(|p| p.as_bytes() != sess.conn.application_proto())
+                    {
+                        silent_drops.push((id, "protocol_mismatch"));
+                        continue;
+                    }
                     let peer_cert_der = sess.conn.peer_cert().map(ToOwned::to_owned);
                     let verified_spki = peer_cert_der
                         .as_deref()
@@ -5932,7 +5924,7 @@ impl DeviceDriver {
 
                 // Only pump application streams once control acknowledged `established`.
                 if sess.state == OriginConnState::Established {
-                    if sess.auth.listener_kind == ListenerKind::HttpGatewayH3 {
+                    if sess.conn.application_proto() == HTTP3_ALPN {
                         if sess.h3.is_none() {
                             if let Ok(h3_cfg) = h3::Config::new() {
                                 if let Ok(h3_conn) =
@@ -5959,6 +5951,7 @@ impl DeviceDriver {
                                             if let Ok(req) = H3OriginRequest::from_h3_headers(
                                                 &list,
                                                 inner.clone(),
+                                                sess.auth.admission_id.clone(),
                                                 sess.auth.auth_context.clone(),
                                                 sess.verified_peer_cert_der
                                                     .clone()
@@ -6619,13 +6612,10 @@ impl DeviceDriver {
                         {
                             sess.state = OriginConnState::Established;
                             if let Some(info) = sess.pending_offer_info.take() {
-                                if sess.auth.listener_kind == ListenerKind::HttpGatewayH3
+                                if info.negotiated_alpn == HTTP3_ALPN
                                     && self.shared.get_h3_listener(&sess.auth.service_id).is_some()
                                 {
-                                    // Route gateway HTTP/3 requests directly to the service's
-                                    // H3ServiceListener without offering this session to
-                                    // `accept_session()` (prevents double-delivery while leaving
-                                    // concurrent `PeerE2eQuic` sessions on `accept_session()`).
+                                    // A session belongs to exactly one consumer.
                                     sess.dispatched_to_service_listener = true;
                                 } else {
                                     self.shared.offer_origin_session(
@@ -7079,23 +7069,16 @@ impl DeviceDriver {
     }
 }
 
-/// Resolves the mandatory TLS peer SPKI pin for an inbound origin admission session.
-///
-/// - For `ListenerKind::HttpGatewayH3`, the origin MUST require proof of the exact TLS server SPKI
-///   independently authenticated on its live `devices.<base>` control connection. An admission's
-///   announced `peer_spki` is treated strictly as a cross-check and NEVER as an alternate trusted
-///   key.
-/// - For `ListenerKind::PeerE2eQuic`, the origin pins the peer caller's registered principal or
-///   acting-service SPKI from the authenticated admission, completely separate from gateway mTLS
-///   even when both negotiate `h3` ALPN.
+/// The current gateway uses the control key. Cross-check that key independently
+/// of the negotiated application protocol and legacy listener metadata.
 fn resolve_expected_origin_peer_spki(
-    listener_kind: ListenerKind,
+    method: wire::AuthMethod,
     announced_spki: [u8; 32],
     control_server_spki: Option<[u8; 32]>,
 ) -> std::result::Result<[u8; 32], &'static str> {
-    match listener_kind {
-        ListenerKind::PeerE2eQuic => Ok(announced_spki),
-        ListenerKind::HttpGatewayH3 => {
+    match method {
+        wire::AuthMethod::Mtls => Ok(announced_spki),
+        wire::AuthMethod::Oauth => {
             let Some(control_spki) = control_server_spki else {
                 return Err("missing_control_server_spki");
             };
@@ -7314,7 +7297,7 @@ mod tests {
 
         // Gateway H3 fails closed when control server SPKI was not proven (e.g. resumed session).
         assert_eq!(
-            resolve_expected_origin_peer_spki(ListenerKind::HttpGatewayH3, wrong_spki, None),
+            resolve_expected_origin_peer_spki(wire::AuthMethod::Oauth, wrong_spki, None),
             Err("missing_control_server_spki")
         );
 
@@ -7323,7 +7306,7 @@ mod tests {
         // trusted key.
         assert_eq!(
             resolve_expected_origin_peer_spki(
-                ListenerKind::HttpGatewayH3,
+                wire::AuthMethod::Oauth,
                 wrong_spki,
                 Some(control_spki),
             ),
@@ -7333,7 +7316,7 @@ mod tests {
         // Gateway H3 accepts ONLY when announced SPKI matches the live control server SPKI.
         assert_eq!(
             resolve_expected_origin_peer_spki(
-                ListenerKind::HttpGatewayH3,
+                wire::AuthMethod::Oauth,
                 control_spki,
                 Some(control_spki),
             ),
@@ -7344,14 +7327,14 @@ mod tests {
         // even when control_server_spki differs or is absent.
         assert_eq!(
             resolve_expected_origin_peer_spki(
-                ListenerKind::PeerE2eQuic,
+                wire::AuthMethod::Mtls,
                 peer_spki,
                 Some(control_spki),
             ),
             Ok(peer_spki)
         );
         assert_eq!(
-            resolve_expected_origin_peer_spki(ListenerKind::PeerE2eQuic, peer_spki, None),
+            resolve_expected_origin_peer_spki(wire::AuthMethod::Mtls, peer_spki, None),
             Ok(peer_spki)
         );
     }

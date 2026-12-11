@@ -1,5 +1,5 @@
 //! Origin-side standards-compliant HTTP/3 server request/response adapter for
-//! OAuth HTTP/3 gateway sessions (`ListenerKind::HttpGatewayH3`).
+//! admitted connections that negotiate `h3`.
 //!
 //! Each accepted [`H3OriginRequest`] surfaces parsed HTTP/3 headers, the
 //! broker-verified [`AuthContext`] (including authoritative `membership_id`,
@@ -236,15 +236,16 @@ impl H3OriginStreamInner {
     }
 }
 
-/// An incoming HTTP/3 request received on an `HttpGatewayH3` admitted QUIC session.
+/// An incoming HTTP/3 request received on an admitted QUIC session.
 pub struct H3OriginRequest {
     method: String,
     path: String,
     scheme: Option<String>,
     authority: Option<String>,
     headers: Vec<(String, String)>,
+    admission_id: String,
     auth_context: AuthContext,
-    gateway_cert_der: Vec<u8>,
+    peer_cert_der: Vec<u8>,
     inner: Arc<H3OriginStreamInner>,
 }
 
@@ -252,8 +253,9 @@ impl H3OriginRequest {
     pub(crate) fn from_h3_headers(
         raw: &[h3::Header],
         inner: Arc<H3OriginStreamInner>,
+        admission_id: String,
         auth_context: AuthContext,
-        gateway_cert_der: Vec<u8>,
+        peer_cert_der: Vec<u8>,
     ) -> Result<Self> {
         let mut method: Option<String> = None;
         let mut path: Option<String> = None;
@@ -261,6 +263,10 @@ impl H3OriginRequest {
         let mut authority: Option<String> = None;
         let mut headers = Vec::new();
 
+        let via_gateway = auth_context
+            .transport_peer
+            .as_ref()
+            .is_some_and(|peer| peer.role == crate::wire::TransportPeerRole::Gateway);
         for h in raw {
             let name = std::str::from_utf8(h.name())
                 .map_err(|_| Error::Protocol("non-UTF-8 H3 header name".into()))?
@@ -273,6 +279,10 @@ impl H3OriginRequest {
                 ":path" => path = Some(value),
                 ":scheme" => scheme = Some(value),
                 ":authority" => authority = Some(value),
+                // A direct HTTP/3 caller cannot supply gateway provenance.
+                other
+                    if !via_gateway
+                        && (other.starts_with("x-tklink-") || other.starts_with("x-tk-")) => {}
                 other if !other.starts_with(':') => headers.push((name, value)),
                 _ => {}
             }
@@ -287,8 +297,9 @@ impl H3OriginRequest {
             scheme,
             authority,
             headers,
+            admission_id,
             auth_context,
-            gateway_cert_der,
+            peer_cert_der,
             inner,
         })
     }
@@ -304,10 +315,28 @@ impl H3OriginRequest {
         &self.auth_context.membership_id
     }
 
-    /// Verified leaf X.509 certificate DER presented by the Tk Link gateway on the underlying
-    /// mTLS QUIC session (whose SPKI matches the origin's live `devices.<base>` control server).
+    /// Admission shared by streams on this pooled connection.
+    pub fn admission_id(&self) -> &str {
+        &self.admission_id
+    }
+
+    /// Verified TLS leaf certificate of the connected peer.
+    pub fn peer_cert_der(&self) -> &[u8] {
+        &self.peer_cert_der
+    }
+
+    /// Gateway leaf certificate, or an empty slice for a direct caller.
     pub fn gateway_cert_der(&self) -> &[u8] {
-        &self.gateway_cert_der
+        if self
+            .auth_context
+            .transport_peer
+            .as_ref()
+            .is_some_and(|peer| peer.role == crate::wire::TransportPeerRole::Gateway)
+        {
+            self.peer_cert_der()
+        } else {
+            &[]
+        }
     }
 
     /// QUIC stream identifier for this HTTP/3 request.

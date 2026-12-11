@@ -754,26 +754,26 @@ impl AdmissionPath {
     }
 }
 
-/// Admission session mode distinguishing peer E2E QUIC from OAuth HTTP/3 gateway sessions.
+/// Admission session mode. Current brokers use PeerE2e for every caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum SessionMode {
     /// Direct or relayed peer-to-peer end-to-end QUIC session authenticated by peer mTLS.
     #[default]
     #[serde(rename = "peer_e2e")]
     PeerE2e,
-    /// OAuth-authenticated public HTTP edge proxied as HTTP/3 over an admitted QUIC session.
+    /// Legacy gateway mode accepted from older brokers.
     #[serde(rename = "gateway_http_oauth")]
     GatewayHttpOAuth,
 }
 
-/// Listener kind advertised on admissions so an origin dispatches peer QUIC vs HTTP/3 gateway cleanly.
+/// Control metadata retained for compatibility. Negotiated ALPN selects the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ListenerKind {
     /// Peer-to-peer end-to-end QUIC listener.
     #[default]
     #[serde(rename = "peer_e2e_quic")]
     PeerE2eQuic,
-    /// OAuth HTTP/3 gateway listener (`tklink-http-gateway: 1`, `ALPN "h3"`).
+    /// Legacy gateway listener accepted from older brokers.
     #[serde(rename = "http_gateway_h3")]
     HttpGatewayH3,
 }
@@ -1120,9 +1120,9 @@ pub fn parse_admission_response(
 pub struct AdmittedNotice {
     /// Monotonic sequence number for cursor acknowledgement.
     pub seq: u64,
-    /// Peer E2E QUIC vs OAuth HTTP/3 gateway session mode.
+    /// Admission mode reported by the broker. Current brokers use `PeerE2e`.
     pub session_mode: SessionMode,
-    /// Listener kind (`PeerE2eQuic` or `HttpGatewayH3`).
+    /// Listener metadata for compatibility with older brokers.
     pub listener_kind: ListenerKind,
     /// Explicit inner protocol when advertised (e.g. `Some("h3")` for gateway).
     pub protocol: Option<String>,
@@ -1142,8 +1142,12 @@ pub struct AdmittedNotice {
     pub subject: AdmissionSubject,
     /// Verified layered authentication context for origin policy dispatch.
     pub auth_context: AuthContext,
-    /// SHA-256 of the caller's DER SPKI for pinned TLS 1.3 client verification.
-    pub peer_spki: [u8; 32],
+    /// Attested caller key, independent of any gateway key.
+    pub peer_spki: Option<[u8; 32]>,
+    /// Attested gateway key, when present.
+    pub gateway_spki: Option<[u8; 32]>,
+    /// Pin selected by the authenticated transport peer role.
+    pub transport_spki: [u8; 32],
     /// Raw `0xE0` identity TLV bytes.
     pub identity_tlv: Vec<u8>,
     /// Decoded and cross-checked `0xE0` caller identity.
@@ -1210,6 +1214,10 @@ pub struct CancelledNotice {
     pub membership_id: String,
     /// Verified layered authentication context preserved before cleanup.
     pub auth_context: AuthContext,
+    /// Caller and gateway keys from the cancelled admission.
+    pub peer_spki: Option<[u8; 32]>,
+    /// Gateway key when attested.
+    pub gateway_spki: Option<[u8; 32]>,
     /// Cancellation reason (`"grant_revoked"`, `"oauth_grant_revoked"`, `"service_revoked"`,
     /// `"caller_disconnected"`, `"origin_cancelled"`, `"expired"`, etc.).
     pub reason: String,
@@ -1377,6 +1385,7 @@ struct RawNoticeItem {
     subject_kind: Option<SubjectKind>,
     subject_id: Option<String>,
     peer_spki: Option<String>,
+    gateway_spki: Option<String>,
     caller: Option<RawCaller>,
     #[serde(default)]
     auth_context: Option<AuthContext>,
@@ -1503,10 +1512,6 @@ fn parse_known_notice(
                 let subject_id = item.subject_id.filter(|s| !s.is_empty()).ok_or_else(|| {
                     Error::Protocol("missing subject_id in admitted notice".into())
                 })?;
-                let peer_spki_hex = item.peer_spki.as_deref().ok_or_else(|| {
-                    Error::Protocol("missing peer_spki in admitted notice".into())
-                })?;
-                let peer_spki = parse_spki_sha256_hex(peer_spki_hex)?;
                 let caller = item.caller.ok_or_else(|| {
                     Error::Protocol("missing caller metadata in admitted notice".into())
                 })?;
@@ -1521,6 +1526,18 @@ fn parse_known_notice(
                     SessionMode::PeerE2e => ListenerKind::PeerE2eQuic,
                     SessionMode::GatewayHttpOAuth => ListenerKind::HttpGatewayH3,
                 });
+                let peer_spki = item
+                    .peer_spki
+                    .as_deref()
+                    .map(parse_spki_sha256_hex)
+                    .transpose()?;
+                let gateway_spki = item
+                    .gateway_spki
+                    .as_deref()
+                    .map(parse_spki_sha256_hex)
+                    .transpose()?;
+                let transport_spki =
+                    transport_pin(&auth_context, session_mode, peer_spki, gateway_spki)?;
                 let (identity_tlv, caller_identity, subject, auth_context) =
                     validate_subject_tlv_and_context(
                         session_mode,
@@ -1529,7 +1546,7 @@ fn parse_known_notice(
                         &membership_id,
                         subject_kind,
                         subject_id,
-                        &peer_spki,
+                        &transport_spki,
                         caller,
                         auth_context,
                         identity_b64,
@@ -1547,9 +1564,7 @@ fn parse_known_notice(
                 };
                 let discovery_secret = match item.discovery_secret.as_deref() {
                     Some(hex_str) if !hex_str.is_empty() => {
-                        if session_mode != SessionMode::PeerE2e
-                            || listener_kind != ListenerKind::PeerE2eQuic
-                        {
+                        if subject.kind == SubjectKind::OauthUser {
                             return Err(Error::Protocol(
                                 "gateway admitted notice must not carry discovery_secret".into(),
                             ));
@@ -1572,6 +1587,8 @@ fn parse_known_notice(
                     subject,
                     auth_context,
                     peer_spki,
+                    gateway_spki,
+                    transport_spki,
                     identity_tlv,
                     caller_identity,
                     client_endpoint,
@@ -1600,6 +1617,16 @@ fn parse_known_notice(
                     service_id,
                     membership_id,
                     auth_context,
+                    peer_spki: item
+                        .peer_spki
+                        .as_deref()
+                        .map(parse_spki_sha256_hex)
+                        .transpose()?,
+                    gateway_spki: item
+                        .gateway_spki
+                        .as_deref()
+                        .map(parse_spki_sha256_hex)
+                        .transpose()?,
                     reason: item.reason.unwrap_or_else(|| "cancelled".into()),
                     extra: item.extra,
                 })));
@@ -1799,9 +1826,9 @@ pub struct HandshakeReportRequest {
 /// for `event: "started"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttemptAuthorization {
-    /// Peer E2E QUIC vs OAuth HTTP/3 gateway session mode.
+    /// Admission mode reported by the broker. Current brokers use `PeerE2e`.
     pub session_mode: SessionMode,
-    /// Listener kind (`PeerE2eQuic` or `HttpGatewayH3`).
+    /// Listener metadata for compatibility with older brokers.
     pub listener_kind: ListenerKind,
     /// Explicit inner protocol when advertised (e.g. `Some("h3")` for gateway).
     pub protocol: Option<String>,
@@ -1821,8 +1848,12 @@ pub struct AttemptAuthorization {
     pub subject: AdmissionSubject,
     /// Verified layered authentication context for origin policy dispatch.
     pub auth_context: AuthContext,
-    /// SHA-256 of the caller's DER SPKI.
-    pub peer_spki: [u8; 32],
+    /// Attested caller key, independent of any gateway key.
+    pub peer_spki: Option<[u8; 32]>,
+    /// Attested gateway key, when present.
+    pub gateway_spki: Option<[u8; 32]>,
+    /// Pin selected by the authenticated transport peer role.
+    pub transport_spki: [u8; 32],
     /// Raw `0xE0` identity TLV bytes.
     pub identity_tlv: Vec<u8>,
     /// Decoded and cross-checked caller identity.
@@ -1859,7 +1890,8 @@ struct RawAttemptAuthorization {
     expires_at: u64,
     subject_kind: SubjectKind,
     subject_id: String,
-    peer_spki: String,
+    peer_spki: Option<String>,
+    gateway_spki: Option<String>,
     caller: RawCaller,
     auth_context: AuthContext,
     identity: String,
@@ -1926,12 +1958,22 @@ pub fn parse_attempt_authorization(
             "missing membership_id in attempt_authorized".into(),
         ));
     }
-    let peer_spki = parse_spki_sha256_hex(&raw.peer_spki)?;
     let session_mode = raw.session_mode.unwrap_or_default();
     let listener_kind = raw.listener_kind.unwrap_or(match session_mode {
         SessionMode::PeerE2e => ListenerKind::PeerE2eQuic,
         SessionMode::GatewayHttpOAuth => ListenerKind::HttpGatewayH3,
     });
+    let peer_spki = raw
+        .peer_spki
+        .as_deref()
+        .map(parse_spki_sha256_hex)
+        .transpose()?;
+    let gateway_spki = raw
+        .gateway_spki
+        .as_deref()
+        .map(parse_spki_sha256_hex)
+        .transpose()?;
+    let transport_spki = transport_pin(&raw.auth_context, session_mode, peer_spki, gateway_spki)?;
     let (identity_tlv, caller_identity, subject, auth_context) = validate_subject_tlv_and_context(
         session_mode,
         listener_kind,
@@ -1939,7 +1981,7 @@ pub fn parse_attempt_authorization(
         &raw.membership_id,
         raw.subject_kind,
         raw.subject_id,
-        &peer_spki,
+        &transport_spki,
         raw.caller,
         raw.auth_context,
         &raw.identity,
@@ -1960,6 +2002,8 @@ pub fn parse_attempt_authorization(
         subject,
         auth_context,
         peer_spki,
+        gateway_spki,
+        transport_spki,
         identity_tlv,
         caller_identity,
         connection_ref: raw.connection_ref,
@@ -2140,6 +2184,26 @@ fn validate_oauth_authorized_context(
     Ok(())
 }
 
+// Only the authenticated transport role selects the TLS pin. Other attested
+// keys can coexist and are available to policy without proving possession.
+fn transport_pin(
+    context: &AuthContext,
+    mode: SessionMode,
+    caller: Option<[u8; 32]>,
+    gateway: Option<[u8; 32]>,
+) -> Result<[u8; 32]> {
+    match context.transport_peer.as_ref().map(|p| p.role) {
+        Some(TransportPeerRole::Caller) => caller,
+        // Older brokers used peer_spki for the gateway's transport key.
+        Some(TransportPeerRole::Gateway) if mode == SessionMode::GatewayHttpOAuth => {
+            gateway.or(caller)
+        }
+        Some(TransportPeerRole::Gateway) => gateway,
+        None => None,
+    }
+    .ok_or_else(|| Error::Protocol("missing admission transport key".into()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_subject_tlv_and_context(
     session_mode: SessionMode,
@@ -2166,7 +2230,7 @@ fn validate_subject_tlv_and_context(
     let peer_spki = parse_spki_sha256_hex(&peer.spki_sha256)?;
     if peer_spki != *expected_peer_spki {
         return Err(Error::Protocol(
-            "auth_context.transport_peer.spki_sha256 disagrees with peer_spki".into(),
+            "auth_context.transport_peer.spki_sha256 disagrees with admission transport key".into(),
         ));
     }
 
@@ -2244,14 +2308,15 @@ fn validate_subject_tlv_and_context(
             Ok((identity_tlv, caller_identity, subject, auth_context))
         }
         SubjectKind::OauthUser => {
-            if session_mode != SessionMode::GatewayHttpOAuth
-                || listener_kind != ListenerKind::HttpGatewayH3
-                || auth_context.auth_method != AuthMethod::Oauth
+            if !matches!(
+                (session_mode, listener_kind),
+                (SessionMode::PeerE2e, ListenerKind::PeerE2eQuic)
+                    | (SessionMode::GatewayHttpOAuth, ListenerKind::HttpGatewayH3)
+            ) || auth_context.auth_method != AuthMethod::Oauth
                 || peer.role != TransportPeerRole::Gateway
             {
                 return Err(Error::Protocol(
-                    "oauth_user subject_kind requires gateway_http_oauth / http_gateway_h3 / oauth mode"
-                        .into(),
+                    "oauth_user subject_kind requires OAuth and a gateway transport peer".into(),
                 ));
             }
             let oauth = auth_context.oauth.clone().ok_or_else(|| {
@@ -2758,6 +2823,22 @@ mod tests {
             ],
             "next_cursor": 5
         });
+        let mut unified =
+            serde_json::json!({"notices": [notices_json["notices"][1]], "next_cursor": 5});
+        let gateway = &mut unified["notices"][0];
+        gateway["session_mode"] = serde_json::json!("peer_e2e");
+        gateway["listener_kind"] = serde_json::json!("peer_e2e_quic");
+        gateway["gateway_spki"] = serde_json::json!(spki);
+        gateway["peer_spki"] = serde_json::json!("ab".repeat(32));
+        let batch = parse_notices_response(unified.to_string().as_bytes()).unwrap();
+        assert!(matches!(&batch.notices[0], AdmissionNotice::Admitted(n)
+            if n.peer_spki == Some([0xab;32]) && n.gateway_spki == Some(n.transport_spki)));
+        unified["notices"][0]["gateway_spki"] = serde_json::json!("bc".repeat(32));
+        assert_rejected_notice(&unified);
+        unified["notices"][0]["gateway_spki"] = serde_json::Value::Null;
+        assert_rejected_notice(&unified);
+
+        // A pre-migration broker uses peer_spki for gateway proof.
         let batch = parse_notices_response(notices_json.to_string().as_bytes()).unwrap();
         assert_eq!(batch.notices.len(), 2);
         assert!(matches!(

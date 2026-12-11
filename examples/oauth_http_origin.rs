@@ -3,7 +3,7 @@
 //! on the intended user grant with `allowed_auth_methods: ["mtls", "oauth"]`.
 //!
 //! 1. Service-scoped HTTP/3 request listener (`endpoint.listen_http3(&service_id)?`) handling
-//!    gateway-terminated OAuth HTTP/3 requests (`H3OriginRequest`) with per-request
+//!    all requests negotiating HTTP/3 (`H3OriginRequest`) with per-request
 //!    `membership_id` + layered `AuthContext` and streaming bodies (no per-session accept loop
 //!    and no app TLS layer to implement).
 //! 2. Concurrent peer E2E mTLS QUIC sessions (`endpoint.accept_session()?`) on the exact same
@@ -108,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         reg.service_id, reg.endpoint
     );
 
-    // Consumer 1: local service-scoped HTTP/3 request listener for OAuth gateway requests.
+    // Consumer 1: all admitted connections negotiating h3.
     let h3_listener = endpoint.listen_http3(&service_id)?;
     thread::spawn(move || {
         while let Ok(Some(req)) = h3_listener.accept() {
@@ -164,7 +164,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Consumer 2: concurrent peer E2E mTLS QUIC sessions on the exact same service & UDP socket.
+    // Consumer 2: sessions negotiating tk-demo/1 on the same service.
     while let Some(session) = endpoint.accept_session()? {
         thread::spawn(move || handle_peer_e2e_session(session));
     }

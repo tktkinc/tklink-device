@@ -59,29 +59,24 @@ native QUIC / HTTP/3 devices relay (`devices.<base>`, specified in
   * Exposes authenticated subjects (`AdmissionSubject`: `Principal`, acting `Service`, or
     `OauthUser`) and broker-verified layered [`AuthContext`] (including authoritative
     `membership_id`) derived solely from `devices.<base>` control.
-* **Concurrent OAuth HTTP/3 Gateway + Peer E2E Dual-Accept (`listen_http3` + `accept_session`)**:
-  * One `DeviceEndpoint`, one bound UDP socket, one `service_id`, and one ordinary
-    `serve_service(service_id)` registration concurrently accept **both**:
-    1. Gateway-terminated OAuth HTTP/3 requests (`ListenerKind::HttpGatewayH3`) surfaced directly
-       via `DeviceEndpoint::listen_http3(service_id) -> Result<H3ServiceListener>` with
-       `H3OriginRequest` (`method`, `path`, `headers`, `membership_id`, `auth_context`,
-       `gateway_cert_der`, streaming `read_body`, `send_response_headers`, `write_body`, `finish`,
-       `reset`, `is_cancelled`); and
-    2. Peer E2E QUIC connections (`ListenerKind::PeerE2eQuic`) surfaced via
-       `DeviceEndpoint::accept_session()` / `accept_session_timeout()`, with `RelayStream`
-       carrying `membership_id()` and `auth_context()` without altering opaque stream bytes.
-  * Dispatched strictly by trusted broker-authenticated `session_mode` / `listener_kind`, even
-    when both negotiate `h3` ALPN.
+* **Application protocols on admitted QUIC connections**
+  * Configure `inner_alpns` with `h3` for HTTP/3 and separate application identifiers
+    for opaque streams. All sessions use the same admission and authorization hooks.
+  * `listen_http3(service_id)` receives requests for the service across connections
+    negotiating `h3`. Otherwise use `accept_session()` and then `accept_h3_request()`
+    for `h3` or `accept_stream()` for other protocols. Each session has one consumer.
+  * Use `auth_context()` for identity and `peer_cert_der()` for the verified TLS peer.
+    A gateway connection carries an OAuth user's authority. A native HTTP/3 caller
+    authenticates with its own key. ALPN only identifies the application protocol.
   * **Control-server SPKI binding & TLS 1.3 resumption**: `DeviceEndpoint` independently records
     the live `devices.<base>` TLS server SPKI (`DeviceEndpoint::control_server_spki()`) and
-    requires exact mTLS proof of that same SPKI on every `HttpGatewayH3` connection (admission
-    `peer_spki` is a cross-check only, never an alternate trusted key). Optional ticket-based
+    requires exact mTLS proof of that same SPKI on every gateway connection (admission
+    `gateway_spki` is a cross-check only, never an alternate trusted key). Optional ticket-based
     resumption (`DeviceEndpoint::control_session_ticket()` +
     `DeviceEndpoint::connect_with_session_ticket()`) scopes tickets to `(broker_server_name,
     client_spki, server_spki)`, preserves the exact original proven server SPKI across resumption
     (falling back cleanly to a full handshake if the broker declines resumption on a retired key),
-    and never enables 0-RTT early data. E2E peer `authorizer` callbacks and caller key checks apply
-    strictly to `SessionMode::PeerE2e`.
+    and never enables 0-RTT early data. The origin `authorizer` runs for both native and gateway admissions.
   * `DeviceConfig::handshake_verifier` is an optional check inside every peer E2E inner TLS
     handshake, on both the caller and the origin side, after the peer's key has matched the
     broker's pin. It is shown the peer's leaf certificate, any certificates the peer sent after
