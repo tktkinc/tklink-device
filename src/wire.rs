@@ -1011,6 +1011,10 @@ pub struct Admission {
     pub relay_endpoint: SocketAddr,
     /// Optional direct UDP candidate (validated origin control tuple).
     pub direct_endpoint: Option<SocketAddr>,
+    /// Validated UDP hints paired with each independent origin route.
+    pub direct_candidates: Vec<(SocketAddr, u32)>,
+    /// Alternative relay routes, in broker preference order.
+    pub relay_routes: Vec<u32>,
     /// SHA-256 of the origin's DER SPKI for pinned TLS 1.3 verification.
     pub origin_spki: [u8; 32],
     /// Optional validated caller UDP address observed by the broker (`None` when the caller
@@ -1022,6 +1026,12 @@ pub struct Admission {
 }
 
 #[derive(Deserialize)]
+struct RawCandidate {
+    address: String,
+    route_id: std::num::NonZeroU32,
+}
+
+#[derive(Deserialize)]
 struct RawAdmission {
     origin_device_service_id: std::num::NonZeroU32,
     admission_id: String,
@@ -1030,6 +1040,10 @@ struct RawAdmission {
     expires_at: u64,
     relay_endpoint: String,
     direct_endpoint: Option<String>,
+    #[serde(default)]
+    direct_candidates: Vec<RawCandidate>,
+    #[serde(default)]
+    relay_routes: Vec<std::num::NonZeroU32>,
     origin_spki: String,
     client_endpoint: Option<String>,
     #[serde(default)]
@@ -1100,7 +1114,20 @@ pub fn parse_admission_response(
         Some(hex_str) if !hex_str.is_empty() => Some(DiscoverySecret::from_hex(hex_str)?),
         _ => None,
     };
+    let mut direct_candidates = Vec::new();
+    for candidate in raw.direct_candidates {
+        let addr = parse_ipv4_socket_addr(&candidate.address, "direct candidate")?;
+        if !addr.ip().is_unspecified()
+            && addr.port() != 0
+            && !direct_candidates.iter().any(|(a, _)| *a == addr)
+        {
+            direct_candidates.push((addr, candidate.route_id.get()));
+        }
+    }
+    let relay_routes = raw.relay_routes.into_iter().map(|id| id.get()).collect();
     Ok(Admission {
+        direct_candidates,
+        relay_routes,
         origin_device_service_id: raw.origin_device_service_id.get(),
         admission_id,
         hostname,
@@ -2502,6 +2529,11 @@ mod tests {
             "origin_device_service_id": 123,
             "relay_endpoint": "0.0.0.0:443",
             "direct_endpoint": "203.0.113.10:51820",
+            "direct_candidates": [
+                {"address": "203.0.113.10:51820", "route_id": 123},
+                {"address": "203.0.113.11:51821", "route_id": 124}
+            ],
+            "relay_routes": [123, 124],
             "origin_spki": spki,
             "client_endpoint": "198.51.100.7:51820",
         });
@@ -2509,6 +2541,11 @@ mod tests {
         let adm =
             parse_admission_response(adm_json.to_string().as_bytes(), svc, control_remote).unwrap();
         assert_eq!(adm.relay_endpoint, control_remote);
+        assert_eq!(
+            adm.direct_candidates.last(),
+            Some(&("203.0.113.11:51821".parse().unwrap(), 124))
+        );
+        assert_eq!(adm.relay_routes, [123, 124]);
         assert_eq!(
             adm.direct_endpoint,
             Some("203.0.113.10:51820".parse().unwrap())

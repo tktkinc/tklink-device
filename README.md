@@ -4,6 +4,19 @@ First-class Rust library implementing **both caller and origin roles** for the d
 native QUIC / HTTP/3 devices relay (`devices.<base>`, specified in
 [`docs/DEVICES_RELAY.md`](../../../docs/DEVICES_RELAY.md)).
 
+## Connect to a peer
+
+```rust
+let session = tklink_device::connect(config, service_id, b"my-app/1")?;
+let stream = session.open_stream()?;
+```
+
+Pass a `DeviceConfig` with your local device UUID and credentials, the destination
+service UUID, and the peer protocol. Each call opens a dedicated broker connection,
+binds the device, requests an admission, and tries direct QUIC with relay fallback.
+Closing or dropping the session shuts down that connection. To share a running
+device across calls, use `device.admit_and_dial(service_id, alpn)`.
+
 ## What this crate implements
 
 ### Native QUIC Admissions (`DeviceEndpoint` — recommended)
@@ -23,8 +36,8 @@ native QUIC / HTTP/3 devices relay (`devices.<base>`, specified in
   * `dial(&admission, alpn)` supports multiple **concurrent** direct and/or relayed QUIC
     connections and fresh re-dials after closing earlier sessions before expiry.
   * Defaults to **direct-first with fresh relayed fallback** (`DialStrategy::DirectFirstThenRelay`):
-    attempts `admission.direct_endpoint` first and falls back to a fresh QUIC handshake over
-    `admission.relay_endpoint` if direct fails or times out.
+    probes distinct direct candidates and falls back to a fresh QUIC handshake over
+    the available relay routes if direct fails or times out.
   * Authenticates the origin via normal TLS 1.3 certificate proof pinned to `origin_spki`
     learned from authenticated control (never trusting SNI or a shared wildcard secret).
 * **Origin serving (`serve_service` / `accept_session` / `cancel_admission`)**:
@@ -35,7 +48,7 @@ native QUIC / HTTP/3 devices relay (`devices.<base>`, specified in
     `SelectCertError::RETRY`) on a throwaway probe connection that has no way to send:
     unknown SNIs are dropped silently,
     and valid admission Initials are held silently until a matching authenticated `admitted`
-    notice arrives.
+    notice arrives or is fetched over control.
   * Reports `started`, `established`, `failed`, and `closed` lifecycle events over
     `POST /relay/admissions/<id>/handshakes` for both direct and relayed attempts, uses only
     broker-allocated routable CIDs, and enforces TLS 1.3 client-certificate SPKI pinning

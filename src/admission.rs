@@ -355,11 +355,11 @@ impl DeviceConfig {
 /// Strategy controlling how [`DeviceEndpoint::dial_with_options`] attempts direct vs relayed paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DialStrategy {
-    /// Try `admission.direct_endpoint` first (when present), then fall back to a fresh QUIC
+    /// Probe the available direct addresses first, then fall back to a fresh QUIC
     /// handshake over `admission.relay_endpoint` if direct fails or times out.
     #[default]
     DirectFirstThenRelay,
-    /// Attempt only `admission.direct_endpoint` (no relay fallback).
+    /// Attempt direct addresses only (no relay fallback).
     DirectOnly,
     /// Skip direct and dial `admission.relay_endpoint` directly.
     RelayOnly,
@@ -473,7 +473,7 @@ enum DeviceCmd {
     },
     Admit {
         service_id: String,
-        ttl_seconds: Option<u64>,
+        body: Option<Vec<u8>>,
         reply: mpsc::SyncSender<Result<Admission>>,
     },
     CancelAdmission {
@@ -918,8 +918,26 @@ impl AdmissionSessionShared {
     }
 }
 
+/// Connects to a peer service using a dedicated device endpoint.
+///
+/// Opens the broker transport, binds the local device, requests an admission,
+/// then tries direct QUIC with relay fallback. Closing or dropping the returned
+/// session also shuts down its endpoint. To share a running endpoint across
+/// sessions, use [`DeviceEndpoint::admit_and_dial`].
+pub fn connect(config: DeviceConfig, service_id: &str, alpn: &[u8]) -> Result<AdmissionSession> {
+    let service_id = normalize_service_id(service_id)?;
+    if alpn.is_empty() || alpn.len() > 255 {
+        return Err(Error::InvalidConfig("ALPN must be 1 to 255 bytes".into()));
+    }
+    let endpoint = DeviceEndpoint::connect(config)?;
+    let (_, mut session) = endpoint.admit_and_dial(&service_id, alpn)?;
+    session.owned_endpoint = Some(Box::new(endpoint));
+    Ok(session)
+}
+
 /// An established native QUIC admission session (caller or origin, direct or relayed).
 pub struct AdmissionSession {
+    owned_endpoint: Option<Box<DeviceEndpoint>>,
     id: SessionHandleId,
     info: AdmissionSessionInfo,
     device: Arc<DeviceShared>,
@@ -1138,8 +1156,12 @@ impl AdmissionSession {
         lock_recover(&self.shared.close_reason).clone()
     }
 
-    /// Cleanly closes this QUIC admission session without closing the shared [`DeviceEndpoint`].
+    /// Closes the session and any dedicated endpoint created by [`connect`].
+    /// A shared [`DeviceEndpoint`] remains available for other sessions.
     pub fn close(&self) -> Result<()> {
+        if let Some(endpoint) = &self.owned_endpoint {
+            return endpoint.close();
+        }
         if !self.is_closed()
             && self
                 .device
@@ -1391,11 +1413,29 @@ impl DeviceEndpoint {
     /// Requests a reusable expiring native QUIC admission for `service_id` with an optional
     /// requested TTL in seconds (clamped by the broker).
     pub fn admit_with_ttl(&self, service_id: &str, ttl_seconds: Option<u64>) -> Result<Admission> {
+        let body = ttl_seconds.map(|ttl| {
+            serde_json::json!({"ttl_seconds": ttl})
+                .to_string()
+                .into_bytes()
+        });
+        self.request_admission(service_id, body)
+    }
+
+    /// Redeems a single-use certificate ticket on this bound connection.
+    /// Use the same principal that obtained the ticket from the management API.
+    pub fn attach_admission(&self, service_id: &str, ticket: &str) -> Result<Admission> {
+        let body = serde_json::json!({"attach_ticket": ticket})
+            .to_string()
+            .into_bytes();
+        self.request_admission(service_id, Some(body))
+    }
+
+    fn request_admission(&self, service_id: &str, body: Option<Vec<u8>>) -> Result<Admission> {
         let service_id = normalize_service_id(service_id)?;
         let (tx, rx) = mpsc::sync_channel(1);
         self.shared.enqueue_cmd(DeviceCmd::Admit {
             service_id,
-            ttl_seconds,
+            body,
             reply: tx,
         })?;
         self.shared.wake.wake()?;
@@ -1488,6 +1528,7 @@ impl DeviceEndpoint {
         loop {
             if let Some(queued) = queue.pop_front() {
                 return Ok(Some(AdmissionSession {
+                    owned_endpoint: None,
                     id: SessionHandleId::Origin(queued.id),
                     info: queued.info,
                     device: self.shared.clone(),
@@ -1508,6 +1549,7 @@ impl DeviceEndpoint {
         loop {
             if let Some(queued) = queue.pop_front() {
                 return Ok(Some(AdmissionSession {
+                    owned_endpoint: None,
                     id: SessionHandleId::Origin(queued.id),
                     info: queued.info,
                     device: self.shared.clone(),
@@ -1714,6 +1756,7 @@ enum ControlRequestKind {
         admission_id: String,
         reply: mpsc::SyncSender<Result<()>>,
     },
+    LookupAdmission(String),
     HandshakeStarted {
         held_key: HeldKey,
         admission_id: String,
@@ -3173,7 +3216,21 @@ impl DeviceDriver {
         };
 
         let Some(notice) = self.known_admissions.get(&adm_id).cloned() else {
-            // Silently hold until a matching authenticated `admitted` notice arrives (or TTL expires).
+            // SSE is an optimization. A held Initial can recover the authenticated
+            // hint over this origin's control channel, preserving the application authorizer.
+            if !self.control_requests.values().any(|req| {
+                matches!(&req.kind,
+                ControlRequestKind::LookupAdmission(id) if id == &adm_id)
+            }) && self.control_requests.len() < self.config.max_pending_attempts
+            {
+                let _ = self.send_control_request(
+                    b"GET",
+                    &format!("/relay/admissions/{adm_id}"),
+                    &[],
+                    None,
+                    ControlRequestKind::LookupAdmission(adm_id),
+                );
+            }
             return;
         };
 
@@ -3946,6 +4003,7 @@ impl DeviceDriver {
             .filter_map(|(&id, s)| {
                 if s.state == OutboundState::Discovering
                     && s.admission.admission_id == admission_id
+                    && (preferred_outbound_id.is_some() || s.admission.direct_candidates.len() <= 1)
                     && preferred_outbound_id.is_none_or(|pid| pid == id)
                 {
                     Some(id)
@@ -4218,13 +4276,10 @@ impl DeviceDriver {
                 }
                 DeviceCmd::Admit {
                     service_id,
-                    ttl_seconds,
+                    body,
                     reply,
                 } => {
                     let path = format!("/services/{service_id}/admissions");
-                    let body = ttl_seconds.and_then(|ttl| {
-                        serde_json::to_vec(&serde_json::json!({ "ttl_seconds": ttl })).ok()
-                    });
                     let res = self.send_control_request(
                         b"POST",
                         &path,
@@ -4644,7 +4699,9 @@ impl DeviceDriver {
 
                 // If a verified peer-first OriginPing already revealed Origin's real direct
                 // source (possibly NAT-translated vs `direct_endpoint`), start QUIC directly.
+                // With competing origins, wait for a fresh response to this dial.
                 if let Some(origin_addr) = discovered_origin
+                    .filter(|_| admission.direct_candidates.len() <= 1)
                     .filter(|&a| self.is_valid_direct_candidate(a, Some(admission.relay_endpoint)))
                 {
                     let id = self.alloc_session_id();
@@ -4693,12 +4750,25 @@ impl DeviceDriver {
                             total_direct_deadline: now + direct_timeout,
                             sent_nonces: HashMap::new(),
                         };
-                        if let Some(nonce) =
-                            self.send_caller_discovery_ping(&adm_id, hint, Some(id), now)
+                        // Probe distinct endpoints within the same time budget. Every
+                        // address passes the ordinary direct path checks before send.
+                        for target in std::iter::once(hint)
+                            .chain(
+                                admission
+                                    .direct_candidates
+                                    .iter()
+                                    .map(|(addr, _)| *addr)
+                                    .filter(|addr| *addr != hint),
+                            )
+                            .take(MAX_SENT_DISCOVERY_NONCES)
                         {
-                            predial.probes_sent = 1;
-                            predial.next_probe_at = now + DISCOVERY_PING_INTERVAL;
-                            predial.sent_nonces.insert(nonce, hint);
+                            if let Some(nonce) =
+                                self.send_caller_discovery_ping(&adm_id, target, Some(id), now)
+                            {
+                                predial.probes_sent = 1;
+                                predial.next_probe_at = now + DISCOVERY_PING_INTERVAL;
+                                predial.sent_nonces.insert(nonce, target);
+                            }
                         }
                         let mut path_health = PathHealth::new(now, options.strategy);
                         path_health.best_direct = Some(hint);
@@ -4873,6 +4943,23 @@ impl DeviceDriver {
             AdmissionPath::Relay => admission.relay_endpoint,
             AdmissionPath::Direct => target_addr,
         };
+        let mut admission = admission;
+        if path == AdmissionPath::Direct {
+            if let Some((_, route)) = admission
+                .direct_candidates
+                .iter()
+                .find(|(addr, _)| *addr == target_addr)
+            {
+                // A subsequent relay retry must reach the same origin if it already claimed.
+                admission.origin_device_service_id = *route;
+            }
+        } else {
+            admission
+                .relay_routes
+                .retain(|route| *route != admission.origin_device_service_id);
+        }
+        let fallback_to_relay = fallback_to_relay
+            || (path == AdmissionPath::Relay && !admission.relay_routes.is_empty());
         let local_scid = bootstrap_scid(self.local_device_id, admission.origin_device_service_id)?;
         let idle_ms = self.config.timeouts.idle_timeout.as_millis() as u64;
         let client_id = options
@@ -5117,6 +5204,7 @@ impl DeviceDriver {
                         }
                         if let Some(reply) = sess.reply.take() {
                             let _ = reply.send(Ok(AdmissionSession {
+                                owned_endpoint: None,
                                 id: SessionHandleId::Outbound(id),
                                 info,
                                 device: self.shared.clone(),
@@ -5494,6 +5582,11 @@ impl DeviceDriver {
                             .options
                             .relay_timeout
                             .unwrap_or(self.config.timeouts.relay_dial);
+                        if old.path == AdmissionPath::Relay {
+                            if let Some(route) = old.admission.relay_routes.first().copied() {
+                                old.admission.origin_device_service_id = route;
+                            }
+                        }
                         let target = old.admission.relay_endpoint;
                         let new_id = self.alloc_session_id();
                         match self.build_outbound_conn(
@@ -6451,7 +6544,9 @@ impl DeviceDriver {
                     "established report stream reset by broker".into(),
                 );
             }
-            ControlRequestKind::HandshakeTerminal | ControlRequestKind::DiscoveryReport => {}
+            ControlRequestKind::LookupAdmission(_)
+            | ControlRequestKind::HandshakeTerminal
+            | ControlRequestKind::DiscoveryReport => {}
         }
     }
 
@@ -6581,6 +6676,19 @@ impl DeviceDriver {
                         code: req.error_code,
                         message: msg,
                     }));
+                }
+            }
+            ControlRequestKind::LookupAdmission(id) => {
+                if status == 200
+                    && !self.known_admissions.contains_key(&id)
+                    && !self.cancelled_admissions.contains_key(&id)
+                {
+                    if let Ok(batch) = wire::parse_notice_event(&req.body) {
+                        if matches!(batch.notices.as_slice(), [AdmissionNotice::Admitted(notice)] if notice.admission_id == id)
+                        {
+                            self.apply_notices(batch);
+                        }
+                    }
                 }
             }
             ControlRequestKind::HandshakeStarted {
@@ -6889,6 +6997,7 @@ impl DeviceDriver {
                     let _ = reply.send(Err(Error::Closed(reason.to_owned())));
                 }
                 ControlRequestKind::ShutdownUnserve { .. }
+                | ControlRequestKind::LookupAdmission(_)
                 | ControlRequestKind::HandshakeStarted { .. }
                 | ControlRequestKind::HandshakeEstablished { .. }
                 | ControlRequestKind::HandshakeTerminal
@@ -7224,7 +7333,7 @@ mod tests {
         shared
             .enqueue_cmd(DeviceCmd::Admit {
                 service_id: "a8824611-c79e-4c37-b280-9c477a1bb550".into(),
-                ttl_seconds: None,
+                body: None,
                 reply: tx1,
             })
             .unwrap();

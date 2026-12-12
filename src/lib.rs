@@ -1,6 +1,8 @@
 //! Rust SDK for both **caller** and **origin** roles of the Tk Link native QUIC devices relay
 //! (`devices.<base>`), including native QUIC admissions and gateway-terminated OAuth HTTP/3.
 //!
+//! Use [`connect`] to open a peer session in one call, including broker setup and admission.
+//!
 //! # Architecture
 //!
 //! ## Native QUIC Admissions & OAuth HTTP/3 Gateway (`DeviceEndpoint`, recommended)
@@ -53,7 +55,7 @@ pub mod wire;
 pub use admission::{
     AdmissionAuthorizer, AdmissionRole, AdmissionSession, AdmissionSessionInfo,
     ControlSessionTicket, DeviceConfig, DeviceEndpoint, DeviceTimeouts, DialOptions, DialStrategy,
-    H3ServiceListener, HandshakePeer, HandshakeVerifier, PathHealthSnapshot,
+    H3ServiceListener, HandshakePeer, HandshakeVerifier, PathHealthSnapshot, connect,
 };
 pub use carrier::{CarrierConfig, ControlTransport, TransportPreference, TransportStats};
 pub use error::{Error, Result};
