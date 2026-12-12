@@ -456,6 +456,9 @@ impl H3OriginRequest {
                 "H3 response headers already queued on stream".into(),
             ));
         }
+        // Drop may run before the driver sends this header-only response.
+        // Mark FIN queued now, just as write_body does for a final DATA frame.
+        st.out_fin = fin;
         st.out_head = Some(PendingResponseHead {
             status,
             headers: headers.to_vec(),
