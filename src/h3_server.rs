@@ -263,10 +263,6 @@ impl H3OriginRequest {
         let mut authority: Option<String> = None;
         let mut headers = Vec::new();
 
-        let via_gateway = auth_context
-            .transport_peer
-            .as_ref()
-            .is_some_and(|peer| peer.role == crate::wire::TransportPeerRole::Gateway);
         for h in raw {
             let name = std::str::from_utf8(h.name())
                 .map_err(|_| Error::Protocol("non-UTF-8 H3 header name".into()))?
@@ -279,10 +275,8 @@ impl H3OriginRequest {
                 ":path" => path = Some(value),
                 ":scheme" => scheme = Some(value),
                 ":authority" => authority = Some(value),
-                // A direct HTTP/3 caller cannot supply gateway provenance.
-                other
-                    if !via_gateway
-                        && (other.starts_with("x-tklink-") || other.starts_with("x-tk-")) => {}
+                // Admission metadata is authoritative for both gateway and native callers.
+                other if other.starts_with("x-tklink-") || other.starts_with("x-tk-") => {}
                 other if !other.starts_with(':') => headers.push((name, value)),
                 _ => {}
             }
@@ -364,7 +358,7 @@ impl H3OriginRequest {
         self.authority.as_deref()
     }
 
-    /// Regular lowercase HTTP/3 request headers (application headers and verified `x-tklink-*`).
+    /// Regular lowercase HTTP/3 headers. Read identity from `auth_context()`.
     pub fn headers(&self) -> &[(String, String)] {
         &self.headers
     }

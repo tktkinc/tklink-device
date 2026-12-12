@@ -839,7 +839,7 @@ pub struct OAuthAuthContext {
     /// RFC 7662 token audience (present on token-time admissions/requests when bound).
     #[serde(default)]
     pub aud: Option<String>,
-    /// RFC 8707 canonical protected resource indicator URI (`https://<service>.http.<base>`).
+    /// RFC 8707 canonical protected resource indicator URI for the HTTP membership or service.
     #[serde(default)]
     pub resource: Option<String>,
     /// RFC 7662 token type (e.g. `"Bearer"`, present on token-time admissions/requests).
@@ -862,6 +862,12 @@ pub struct AuthContext {
     pub service: String,
     /// The caller's membership of the service (`membership_id`).
     pub membership_id: String,
+    /// HTTP membership UUID for a login on a membership hostname.
+    #[serde(default)]
+    pub http_membership_id: Option<String>,
+    /// Directory mounted at the hostname root. Absent for consent-only notices and native calls.
+    #[serde(default)]
+    pub path_prefix: Option<String>,
     /// Enforced authentication method on the membership (`Mtls` or `Oauth`).
     pub auth_method: AuthMethod,
     /// Authenticated caller subject kind (`Principal`, `Service`, or `OauthUser`).
@@ -1145,6 +1151,8 @@ pub fn parse_admission_response(
 /// Authenticated issuance notice delivered to an origin on the control stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedNotice {
+    /// Shared profile at admission time.
+    pub member: Option<MemberProfile>,
     /// Monotonic sequence number for cursor acknowledgement.
     pub seq: u64,
     /// Admission mode reported by the broker. Current brokers use `PeerE2e`.
@@ -1308,7 +1316,42 @@ pub struct ServiceInviteItem {
     /// Exact grant request ID created or reused at redemption (`None` until redeemed).
     #[serde(default)]
     pub membership_id: Option<String>,
+    /// HTTP membership UUID reserved for this service by the invite.
+    pub http_membership_id: Option<String>,
+    /// Public HTTPS URL for this HTTP membership.
+    pub http_url: Option<String>,
+    /// DNS label of the HTTP membership hostname.
+    pub shortcode: Option<String>,
+    /// Directory mounted at the hostname root.
+    pub path_prefix: Option<String>,
     /// Every other field of the item (`label`, `description`, `access_mode`, `mcp_url`).
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// An HTTP membership bound to the user who redeemed the invite.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct HttpMembership {
+    pub http_membership_id: String,
+    pub membership_id: String,
+    pub service: String,
+    pub user_id: String,
+    pub invite_id: String,
+    pub url: String,
+    pub shortcode: String,
+    pub path_prefix: String,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Profile shared with the service owner when the notice was issued.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MemberProfile {
+    pub user_id: String,
+    /// Consented fields, including those without a value on file.
+    pub shared: Vec<String>,
+    pub name: Option<String>,
+    pub email: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -1322,6 +1365,10 @@ pub struct InviteRedeemedNotice {
     pub service_id: String,
     /// Exact new or reused grant request ID for `service_id`, taken from `invite.services`.
     pub membership_id: String,
+    /// Bound HTTP membership for an HTTP invite.
+    pub http_membership: Option<HttpMembership>,
+    /// Shared profile at redemption.
+    pub member: Option<MemberProfile>,
     /// The redeemed invitation, in the same shape as the REST lookup. `services` holds only
     /// this notice's service.
     pub invite: ServiceInvite,
@@ -1409,6 +1456,8 @@ struct RawNoticeItem {
     expires_at: Option<u64>,
     authorized_at: Option<u64>,
     invite: Option<ServiceInvite>,
+    http_membership: Option<HttpMembership>,
+    member: Option<MemberProfile>,
     subject_kind: Option<SubjectKind>,
     subject_id: Option<String>,
     peer_spki: Option<String>,
@@ -1601,6 +1650,7 @@ fn parse_known_notice(
                     _ => None,
                 };
                 notices.push(AdmissionNotice::Admitted(Box::new(AdmittedNotice {
+                    member: item.member,
                     seq: item.seq,
                     session_mode,
                     listener_kind,
@@ -1700,6 +1750,8 @@ fn parse_known_notice(
                         service_id,
                         membership_id,
                         invite,
+                        http_membership: item.http_membership,
+                        member: item.member,
                         extra: item.extra,
                     },
                 )));
@@ -2673,6 +2725,7 @@ mod tests {
         // `invite` is the ServiceInvite object of GET /v1/service-invites/:invite_id.
         let mut body = serde_json::json!({"notices": [{
             "seq": 7, "type": "invite_redeemed", "service": service,
+            "member": {"user_id": "parent", "shared": ["name", "email"], "name": "Zoë"},
             "invite": {
                 "id": "invite", "scope": "managing_user", "onboarding": "service",
                 "mcp_setup_url": null, "expires_at": "2026-12-14T00:00:00Z", "revoked_at": null,
@@ -2698,6 +2751,12 @@ mod tests {
             (n.invite.id.as_str(), n.invite.scope.as_str()),
             ("invite", "managing_user")
         );
+        assert!(n.http_membership.is_none());
+        let profile = n.member.as_ref().unwrap();
+        assert_eq!(profile.user_id, "parent");
+        assert_eq!(profile.shared, ["name", "email"]);
+        assert_eq!(profile.name.as_deref(), Some("Zoë"));
+        assert!(profile.email.is_none());
         assert_eq!(n.invite.redeemer_user_id.as_deref(), Some("parent"));
         assert_eq!(n.invite.grantee_id.as_deref(), Some("child"));
         // Fields the SDK does not name still arrive, at the level they were sent.
@@ -3149,6 +3208,26 @@ mod tests {
     }
 
     #[test]
+    fn http_membership_context_round_trips_without_using_extra() {
+        let mut raw = serde_json::json!({
+            "service": "s", "membership_id": "grant", "auth_method": "oauth",
+            "subject_kind": "oauth_user", "subject_id": "u",
+            "http_membership_id": "hm", "path_prefix": "/reports"
+        });
+        let ctx: AuthContext = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(ctx.http_membership_id.as_deref(), Some("hm"));
+        assert_eq!(ctx.path_prefix.as_deref(), Some("/reports"));
+        assert!(ctx.extra.is_empty());
+        let encoded = serde_json::to_value(ctx).unwrap();
+        assert_eq!(encoded["http_membership_id"], "hm");
+        assert_eq!(encoded["path_prefix"], "/reports");
+        raw["http_membership_id"] = serde_json::Value::Null;
+        raw["path_prefix"] = serde_json::Value::Null;
+        let legacy: AuthContext = serde_json::from_value(raw).unwrap();
+        assert!(legacy.http_membership_id.is_none() && legacy.path_prefix.is_none());
+    }
+
+    #[test]
     fn auth_context_carries_the_user_and_keeps_facts_this_sdk_does_not_know() {
         let ctx: AuthContext = serde_json::from_value(serde_json::json!({
             "service": "11111111-1111-4111-8111-111111111111",
@@ -3184,6 +3263,8 @@ mod tests {
             }
             let ctx: AuthContext = serde_json::from_value(raw).unwrap();
             assert_eq!(ctx.user_id, None);
+            assert_eq!(ctx.http_membership_id, None);
+            assert_eq!(ctx.path_prefix, None);
             assert!(ctx.extra.is_empty());
         }
     }
