@@ -13,7 +13,7 @@ let stream = session.open_stream()?;
 
 Pass a `DeviceConfig` with your local device UUID and credentials, the destination
 service UUID, and the peer protocol. Each call opens a dedicated broker connection,
-binds the device, requests an admission, and tries direct QUIC with relay fallback.
+binds the device, resolves the membership routes, and tries direct QUIC with relay fallback.
 Closing or dropping the session shuts down that connection. To share a running
 device across calls, use `device.admit_and_dial(service_id, alpn)`.
 
@@ -100,7 +100,7 @@ The client does not restore origin listeners or standalone membership calls.
 
 Call `origin.set_early_session_delivery(true)` before serving to let the
 application read raw 0-RTT streams immediately. By default, `accept_session()`
-waits for TLS and the broker's established acknowledgement. HTTP/3 always waits.
+waits for TLS and authorization. HTTP/3 always waits.
 
 ```rust
 origin.set_early_session_delivery(true);
@@ -118,11 +118,18 @@ An early session has an authorized admission and a pinned ticket identity.
 Its sender may be replaying a previous first flight. `was_offered_early()`
 records how the session was delivered. Use `session.wait_handshake(timeout)?`
 to wake when peer TLS succeeds, or check `is_handshake_complete()` without
-blocking. `wait_confirmed(timeout)` and `is_confirmed()` also require the
-broker acknowledgement on the origin.
+blocking. `wait_confirmed(timeout)` and `is_confirmed()` also require broker confirmation for detached callers.
 The protocol decides whether to act immediately, buffer input, or wait.
 A timeout leaves confirmation pending. A failed handshake or rejected
 confirmation closes the session and fails its streams.
+
+## Sharing a bidirectional stream
+
+Wrap a `RelayStream` in `Arc` and clone the handle for the reader and writer.
+Use `let mut io = handle.as_ref();` on each thread with `std::io::{Read, Write}`.
+A blocked read releases the buffer lock, so another thread can write or call
+`finish()`. Use `stop_reading(code)` to interrupt reads or `reset(code)` to
+interrupt writes. Dropping one handle leaves the others usable.
 
 ## UDP socket sharing
 
@@ -217,13 +224,15 @@ For recent authenticated traffic on each peer path use `session.path_health()?`.
   * Requires `DeviceConfig::device_service_id`, the UUID of a service owned by the device principal (or named in its acting-service certificate). The control connection becomes ready after the broker accepts `PUT /relay/device/<uuid>`. Call `serve_service` with that same UUID. Open a separate endpoint to serve another UUID, even when both have the same owner.
   * The caller generates a fresh 17-byte source CID per dial. Its bootstrap CID contains the caller and origin numeric device service IDs plus eight random bytes. Each rotated CID contains its own device service ID plus twelve fresh random bytes.
   * Uses ordinary unmodified QUIC v1 handshakes with stock client Initial DCIDs and
-    `<admission_id>.relay.<base>` SNI — no custom TLS extensions, no preannounced or hashed
+    `<membership_id>.relay.<base>` SNI — no custom TLS extensions, no preannounced or hashed
     first datagrams, and no per-client `CONNECT` stream.
-* **Reusable expiring admissions (`admit` / `dial` / `dial_with_options`)**:
-  * `admit(service_id)` requests a reusable expiring admission via
-    `POST /services/<id>/admissions`.
-  * `dial(&admission, alpn)` supports multiple **concurrent** direct and/or relayed QUIC
-    connections and fresh re-dials after closing earlier sessions before expiry.
+* **Membership routes**
+  * `device.membership_routes(service_id)` calls `POST /services/<id>/routes`.
+    The returned `Admission` holds the stable membership SNI, origin key and route
+    candidates. Its `admission_id` field is the discovery route key and
+    `expires_at` is `None`. The `admit` method is an alias.
+  * Call `dial(&routes, alpn)` for concurrent direct or relayed sessions.
+    Resolve again when device registrations change.
   * Defaults to **direct-first with fresh relayed fallback** (`DialStrategy::DirectFirstThenRelay`):
     probes distinct direct candidates and falls back to a fresh QUIC handshake over
     the available relay routes if direct fails or times out.
@@ -236,15 +245,12 @@ For recent authenticated traffic on each peer path use `session.path_health()?`.
     ClientHello callback (`set_select_certificate_callback`, which holds the handshake with
     `SelectCertError::RETRY`) on a throwaway probe connection that has no way to send:
     unknown SNIs are dropped silently,
-    and valid admission Initials are held silently until a matching authenticated `admitted`
-    notice arrives or is fetched over control.
-  * Reports `started`, `established`, `failed`, and `closed` lifecycle events over
-    `POST /relay/admissions/<id>/handshakes` for both direct and relayed attempts, uses only
-    broker-allocated routable CIDs, and enforces TLS 1.3 client-certificate SPKI pinning
-    (`peer_spki`)—silently dropping bad-key peers without custom outward errors or application
-    access.
+    and a racing Initial can wait for its authenticated membership record.
+  * Matches the membership SNI and native caller route, pins the TLS peer
+    key and applies local policy. Origin CIDs are issued locally. Detached
+    WSS peers retain the legacy handshake reporting protocol.
   * Exposes `AdmissionSessionInfo::broker_direct_endpoint` (the broker-issued candidate from
-    `POST /services/:id/admissions`) separately from `peer_addr` (the relay or direct endpoint
+    `POST /services/:id/routes`) separately from `peer_addr` (the relay or direct endpoint
     dialed). The origin does not advertise an RFC 9000 `preferred_address`. The origin
     registers its broker-supplied CIDs on the shared UDP socket and dispatches egress by
     `quiche::SendInfo::from`. The caller chooses a 17-byte source CID that identifies both device services for the first Initial. Relays deliver the unchanged Initial to the origin device. Its first reply and later traffic route by the destination CID. Direct UDP paths continue to use
@@ -371,8 +377,13 @@ The gateway prepends the configured `path_prefix` and preserves the query.
 
 Read `req.auth_context().user_id`, `http_membership_id` and `path_prefix` on
 HTTP/3 requests. The last two are optional for legacy service-host logins.
-The admission supplies identity. The SDK discards reserved `x-tklink-*` and
-`x-tk-*` request headers. Forwarding headers describe the original request.
+The gateway uses `<http_membership_id>.http.relay.<base>` for SNI. Whole-service
+OAuth uses `<user_id>.<membership_id>.http.relay.<base>`. Each gateway node can
+reuse the connection across OAuth clients for the same membership. Use
+`req.oauth()` for the current stream's `OAuthDelegation { client_id, scope, exp }`.
+The SDK consumes the three `x-tklink-oauth-*` headers only for a verified gateway
+and filters reserved headers from ordinary request headers. Native HTTP/3
+requests return `None`. Token expiry is in Unix seconds.
 
 A connected origin receives `InviteRedeemedNotice::http_membership` on
 redemption, then an OAuth authorization notice. `AdmittedNotice::member`

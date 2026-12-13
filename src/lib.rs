@@ -30,8 +30,8 @@
 //!   * On sessions negotiating `h3`, [`AdmissionSession::accept_h3_request`] /
 //!     [`AdmissionSession::accept_h3_request_timeout`] returns streaming [`H3OriginRequest`]
 //!     handles exposing [`H3OriginRequest::membership_id`] and
-//!     [`H3OriginRequest::auth_context`] (layered `transport_peer` + standard RFC 7662 / RFC 8707
-//!     `oauth` claims) alongside readable/writable streaming HTTP bodies.
+//!     [`H3OriginRequest::auth_context`] for membership and transport identity, plus
+//!     [`H3OriginRequest::oauth`] for the verified per-stream delegation.
 //!   * For other ALPNs, [`AdmissionSession::accept_stream`] returns
 //!     [`RelayStream`] handles exposing [`RelayStream::membership_id`] and
 //!     [`RelayStream::auth_context`] at delivery without modifying opaque stream bytes.
@@ -68,7 +68,7 @@ pub use admission::{
 };
 pub use carrier::{CarrierConfig, ControlTransport, TransportPreference, TransportStats};
 pub use error::{Error, Result};
-pub use h3_server::H3OriginRequest;
+pub use h3_server::{H3OriginRequest, OAuthDelegation};
 
 pub use stream::RelayStream;
 pub use stun::{DEFAULT_STUN_PROBE_MIN_INTERVAL, UdpRecoverySignal};

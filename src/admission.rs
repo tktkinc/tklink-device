@@ -2,11 +2,9 @@
 //! HTTP/3 control, outbound caller dials (direct-first with fresh relayed fallback), and inbound
 //! origin sessions over a single bound UDP socket.
 //!
-//! Native QUIC
-//! admissions use ordinary unmodified QUIC v1 handshakes with stock client Initial DCIDs and
-//! `<admission_id>.relay.<base>` SNI. Both sides authenticate each other via normal TLS 1.3
-//! mutual certificate proof pinned to SHA-256 SPKI fingerprints from authenticated
-//! admissions and, for paired devices, independently saved peer keys.
+//! Bound devices use membership SNI and native QUIC v1 handshakes.
+//! Both peers verify TLS certificates against the public keys learned from
+//! authenticated control. Paired devices also check independently saved keys.
 
 mod monitor;
 mod reconnect;
@@ -252,7 +250,7 @@ pub struct DeviceTimeouts {
     /// Deadline for outer HTTP/3 control handshake + `SETTINGS` receipt.
     pub outer_handshake: Duration,
     /// Deadline for synchronous control requests (`PUT/DELETE /services/:id/relay`,
-    /// `POST /services/:id/admissions`, `DELETE /relay/admissions/:id`).
+    /// `POST /services/:id/routes`, `DELETE /relay/admissions/:id`).
     pub control_request: Duration,
     /// Deadline for the direct UDP candidate during `DirectFirstThenRelay` (or `DirectOnly`).
     pub direct_dial: Duration,
@@ -429,7 +427,7 @@ pub struct AdmissionSessionInfo {
     pub protocol: Option<String>,
     /// 34-char lowercase hex admission identifier.
     pub admission_id: String,
-    /// SNI hostname `<admission_id>.relay.<base>`.
+    /// SNI identifying the native or HTTP membership.
     pub hostname: String,
     /// Target service UUID.
     pub service_id: String,
@@ -443,7 +441,7 @@ pub struct AdmissionSessionInfo {
     pub peer_addr: SocketAddr,
     /// Shared local UDP socket address bound by the [`DeviceEndpoint`].
     pub local_addr: SocketAddr,
-    /// Direct UDP candidate advertised by `devices.<base>` in `POST /services/:service/admissions`
+    /// Direct UDP candidate advertised by `devices.<base>` in `POST /services/:service/routes`
     /// (present on caller sessions when provided by the broker; `None` on origin sessions).
     pub broker_direct_endpoint: Option<SocketAddr>,
     /// Verified peer SHA-256 SPKI pin.
@@ -457,7 +455,7 @@ pub struct AdmissionSessionInfo {
     /// Broker-verified layered authentication context (present on origin sessions).
     pub auth_context: Option<AuthContext>,
     /// Admission expiration timestamp in Unix seconds.
-    pub expires_at: u64,
+    pub expires_at: Option<u64>,
 }
 
 /// Per-path transport health snapshot for a live [`AdmissionSession`], derived strictly from
@@ -1183,7 +1181,7 @@ impl AdmissionSession {
         )
     }
 
-    /// On the origin, both TLS and broker confirmation have completed.
+    /// The origin verified TLS and local policy, plus broker confirmation for detached peers.
     /// Outbound sessions are only returned after peer authentication.
     pub fn is_confirmed(&self) -> bool {
         self.shared.confirmed.load(Ordering::Acquire)
@@ -1813,21 +1811,14 @@ impl DeviceEndpoint {
         })?
     }
 
-    /// Requests a reusable expiring native QUIC admission for `service_id`
-    /// (`POST /services/<id>/admissions`).
-    pub fn admit(&self, service_id: &str) -> Result<Admission> {
-        self.admit_with_ttl(service_id, None)
+    /// Resolve the live routes and stable membership SNI for this service.
+    pub fn membership_routes(&self, service_id: &str) -> Result<Admission> {
+        self.request_admission(service_id, None)
     }
 
-    /// Requests a reusable expiring native QUIC admission for `service_id` with an optional
-    /// requested TTL in seconds (clamped by the broker).
-    pub fn admit_with_ttl(&self, service_id: &str, ttl_seconds: Option<u64>) -> Result<Admission> {
-        let body = ttl_seconds.map(|ttl| {
-            serde_json::json!({"ttl_seconds": ttl})
-                .to_string()
-                .into_bytes()
-        });
-        self.request_admission(service_id, body)
+    /// Alias for [`Self::membership_routes`].
+    pub fn admit(&self, service_id: &str) -> Result<Admission> {
+        self.membership_routes(service_id)
     }
 
     /// Redeems a single-use certificate ticket on this bound connection.
@@ -1849,7 +1840,7 @@ impl DeviceEndpoint {
         })?;
         self.shared.wake.wake()?;
         rx.recv_timeout(self.control_timeout).map_err(|e| match e {
-            mpsc::RecvTimeoutError::Timeout => Error::Timeout("POST /services/<id>/admissions"),
+            mpsc::RecvTimeoutError::Timeout => Error::Timeout("POST /services/<id>/routes"),
             mpsc::RecvTimeoutError::Disconnected => Error::Closed(
                 self.close_reason()
                     .unwrap_or_else(|| "device endpoint closed during admit".into()),
@@ -1880,7 +1871,7 @@ impl DeviceEndpoint {
     /// direct-first with fresh relayed fallback.
     ///
     /// May be called multiple times concurrently on the same `Admission` and again after earlier
-    /// sessions close while the admission has not expired.
+    /// sessions close while the device routes remain live.
     pub fn dial(&self, admission: &Admission, alpn: &[u8]) -> Result<AdmissionSession> {
         self.dial_with_options(admission, alpn, DialOptions::default())
     }
@@ -1939,7 +1930,7 @@ impl DeviceEndpoint {
     }
 
     /// Allow raw peer sessions with readable 0-RTT data to reach accept_session
-    /// before TLS Finished and broker confirmation. Set before serving.
+    /// before TLS Finished. Set before serving.
     /// The certificate and identity come from the ticket and fresh admission.
     /// The sender has not yet proved liveness. Early work must tolerate replay
     /// and failed confirmation. HTTP/3 continues to require confirmation.
@@ -2369,7 +2360,7 @@ struct SentDiscoveryPing {
 
 struct OriginAdmissionDiscovery {
     service_id: String,
-    expires_at: u64,
+    expires_at: Option<u64>,
     secret: DiscoverySecret,
     proactive_targets: Vec<SocketAddr>,
     proactive_sent: u8,
@@ -2383,7 +2374,7 @@ struct OriginAdmissionDiscovery {
 }
 
 struct CallerAdmissionDiscovery {
-    expires_at: u64,
+    expires_at: Option<u64>,
     secret: DiscoverySecret,
     relay_endpoint: SocketAddr,
     direct_eligible: bool,
@@ -3321,9 +3312,11 @@ impl DeviceDriver {
         // Prune naturally expired known admissions and discovery state (established sessions continue).
         let now_unix = now_unix_secs();
         self.known_admissions
-            .retain(|_, adm| adm.expires_at > now_unix);
-        self.origin_discovery.retain(|_, d| d.expires_at > now_unix);
-        self.caller_discovery.retain(|_, d| d.expires_at > now_unix);
+            .retain(|_, adm| adm.expires_at.is_none_or(|exp| exp > now_unix));
+        self.origin_discovery
+            .retain(|_, d| d.expires_at.is_none_or(|exp| exp > now_unix));
+        self.caller_discovery
+            .retain(|_, d| d.expires_at.is_none_or(|exp| exp > now_unix));
         for d in self.origin_discovery.values_mut() {
             d.sent_pings
                 .retain(|_, p| now.saturating_duration_since(p.sent_at) < DISCOVERY_SENT_NONCE_TTL);
@@ -3679,7 +3672,7 @@ impl DeviceDriver {
             return;
         }
 
-        let alpn_refs = self.config.origin_alpns();
+        let alpn_refs = { self.config.origin_alpns() };
         let Ok(probe_scid) = random_bytes::<LOCAL_CID_LEN>() else {
             return;
         };
@@ -3744,6 +3737,18 @@ impl DeviceDriver {
             self.held_attempts.remove(&held_key);
             return;
         };
+        // Membership notices can race the first packet. Leave the Initial
+        // buffered until its authenticated control event arrives.
+        let sni = normalize_sni_host(&sni);
+        if sni.ends_with(&format!(".{}", self.relay_domain))
+            && wire::parse_admission_hostname(&sni, &self.relay_domain).is_none()
+        {
+            if let Some(held) = self.held_attempts.get_mut(&held_key) {
+                held.extracted_sni = Some(sni);
+            }
+            self.try_start_held_attempt(&held_key);
+            return;
+        }
         let Some(adm_id) = wire::parse_admission_hostname(&sni, &self.relay_domain) else {
             // Unknown / non-admission SNI: silently drop before reply.
             self.held_attempts.remove(&held_key);
@@ -3767,11 +3772,35 @@ impl DeviceDriver {
         if held.started_sent {
             return;
         }
-        let (Some(adm_id), Some(sni)) = (
-            held.extracted_admission_id.clone(),
-            held.extracted_sni.clone(),
-        ) else {
+        let Some(sni) = held.extracted_sni.clone() else {
             return;
+        };
+        let adm_id = if let Some(id) = held.extracted_admission_id.clone() {
+            id
+        } else {
+            let Some(route) = self.known_admissions.values().find(|n| {
+                if n.hostname != sni || n.expires_at.is_some() {
+                    return false;
+                }
+                match n.auth_context.auth_method {
+                    wire::AuthMethod::Oauth => {
+                        held.path == AdmissionPath::Relay && n.protocol.as_deref() == Some("h3")
+                    }
+                    wire::AuthMethod::Mtls => {
+                        let Some(caller) = n.caller_device_service_id else {
+                            return false;
+                        };
+                        // A direct Initial can reach another live registration
+                        // on the shared port after the preferred one exits.
+                        // The relay-specific target check follows below.
+                        held.initial_scid.first() == Some(&0xe1)
+                            && held.initial_scid.get(1..5) == Some(caller.to_be_bytes().as_slice())
+                    }
+                }
+            }) else {
+                return;
+            };
+            route.admission_id.clone()
         };
 
         let Some(notice) = self.known_admissions.get(&adm_id).cloned() else {
@@ -3794,7 +3823,7 @@ impl DeviceDriver {
         };
 
         if !self.registered_services.contains(&notice.service_id)
-            || notice.expires_at <= now_unix_secs()
+            || notice.expires_at.is_some_and(|exp| exp <= now_unix_secs())
             || !notice.hostname.eq_ignore_ascii_case(&sni)
             || self.cancelled_admissions.contains_key(&adm_id)
         {
@@ -3845,6 +3874,44 @@ impl DeviceDriver {
             .any(|s| s.auth.admission_id == adm_id && s.auth.connection_ref == held.connection_ref);
         if duplicate {
             self.held_attempts.remove(held_key);
+            return;
+        }
+
+        if notice.expires_at.is_none() {
+            let (Ok(cid), Ok(flow)) = (device_cid(self.local_device_id), random_bytes::<11>())
+            else {
+                self.held_attempts.remove(held_key);
+                return;
+            };
+            let auth = AttemptAuthorization {
+                session_mode: notice.session_mode,
+                listener_kind: notice.listener_kind,
+                protocol: notice.protocol,
+                admission_id: adm_id,
+                hostname: sni,
+                service_id: notice.service_id,
+                membership_id: notice.membership_id,
+                owner_principal_id: notice.owner_principal_id,
+                expires_at: notice.expires_at,
+                subject: notice.subject,
+                auth_context: notice.auth_context,
+                peer_spki: notice.peer_spki,
+                gateway_spki: notice.gateway_spki,
+                transport_spki: notice.transport_spki,
+                identity_tlv: notice.identity_tlv,
+                caller_identity: notice.caller_identity,
+                connection_ref: held.connection_ref.clone(),
+                path: held.path,
+                client_addr: if raw_relay {
+                    notice.client_endpoint.unwrap_or(held.client_addr)
+                } else {
+                    held.client_addr
+                },
+                flow,
+                cids: vec![cid],
+                attempt_expires_in_ms: 10_000,
+            };
+            self.accept_attempt(held_key.clone(), auth);
             return;
         }
 
@@ -3900,7 +3967,13 @@ impl DeviceDriver {
             .held_attempts
             .iter()
             .filter_map(|(k, v)| {
-                if !v.started_sent && v.extracted_admission_id.as_deref() == Some(admission_id) {
+                if !v.started_sent
+                    && (v.extracted_admission_id.as_deref() == Some(admission_id)
+                        || self
+                            .known_admissions
+                            .get(admission_id)
+                            .is_some_and(|n| v.extracted_sni.as_ref() == Some(&n.hostname)))
+                {
                     Some(k.clone())
                 } else {
                     None
@@ -4054,6 +4127,14 @@ impl DeviceDriver {
             return;
         }
         let report = DiscoveryReportRequest {
+            membership_route: self
+                .origin_discovery
+                .get(admission_id)
+                .is_some_and(|d| d.expires_at.is_none())
+                || self
+                    .caller_discovery
+                    .get(admission_id)
+                    .is_some_and(|d| d.expires_at.is_none()),
             direction,
             nonce: hex::encode(nonce),
             observed_source: observed_source.to_string(),
@@ -4084,7 +4165,7 @@ impl DeviceDriver {
             return;
         };
         if !self.registered_services.contains(&notice.service_id)
-            || notice.expires_at <= now_unix_secs()
+            || notice.expires_at.is_some_and(|exp| exp <= now_unix_secs())
             || self.cancelled_admissions.contains_key(&notice.admission_id)
         {
             return;
@@ -4139,7 +4220,7 @@ impl DeviceDriver {
             };
             if disc.peer_reached
                 || disc.proactive_sent >= MAX_ORIGIN_PROACTIVE_PINGS
-                || disc.expires_at <= now_unix_secs()
+                || disc.expires_at.is_some_and(|exp| exp <= now_unix_secs())
                 || disc.proactive_targets.is_empty()
             {
                 disc.next_proactive_at = None;
@@ -4187,7 +4268,7 @@ impl DeviceDriver {
         let Some(secret) = adm.discovery_secret.clone() else {
             return;
         };
-        if adm.expires_at <= now_unix_secs()
+        if adm.expires_at.is_some_and(|exp| exp <= now_unix_secs())
             || self.cancelled_admissions.contains_key(&adm.admission_id)
         {
             return;
@@ -4325,7 +4406,7 @@ impl DeviceDriver {
             DiscoveryPacketKind::CallerPing => {
                 let (secret, should_report) = {
                     let disc = self.origin_discovery.get_mut(&adm_id)?;
-                    if disc.expires_at <= now_unix
+                    if disc.expires_at.is_some_and(|exp| exp <= now_unix)
                         || !self.registered_services.contains(&disc.service_id)
                     {
                         return None;
@@ -4379,7 +4460,7 @@ impl DeviceDriver {
             }
             DiscoveryPacketKind::CallerPong => {
                 let disc = self.origin_discovery.get_mut(&adm_id)?;
-                if disc.expires_at <= now_unix
+                if disc.expires_at.is_some_and(|exp| exp <= now_unix)
                     || !self.registered_services.contains(&disc.service_id)
                 {
                     return None;
@@ -4396,7 +4477,7 @@ impl DeviceDriver {
             DiscoveryPacketKind::OriginPing => {
                 let (secret, relay_ep, should_report) = {
                     let disc = self.caller_discovery.get_mut(&adm_id)?;
-                    if !disc.direct_eligible || disc.expires_at <= now_unix {
+                    if !disc.direct_eligible || disc.expires_at.is_some_and(|exp| exp <= now_unix) {
                         return None;
                     }
                     if !valid_direct_candidate(
@@ -4462,7 +4543,7 @@ impl DeviceDriver {
             DiscoveryPacketKind::OriginPong => {
                 let matched = {
                     let disc = self.caller_discovery.get_mut(&adm_id)?;
-                    if !disc.direct_eligible || disc.expires_at <= now_unix {
+                    if !disc.direct_eligible || disc.expires_at.is_some_and(|exp| exp <= now_unix) {
                         return None;
                     }
                     if !valid_direct_candidate(
@@ -4503,7 +4584,7 @@ impl DeviceDriver {
                     let Some(disc) = self.caller_discovery.get_mut(&obs.admission_id) else {
                         return;
                     };
-                    if !disc.direct_eligible || disc.expires_at <= now_unix {
+                    if !disc.direct_eligible || disc.expires_at.is_some_and(|exp| exp <= now_unix) {
                         return;
                     }
                     let Some(sent) = disc.sent_pings.remove(&obs.nonce) else {
@@ -4534,7 +4615,7 @@ impl DeviceDriver {
                 // source address as seen by Caller — Origin MUST NEVER probe `obs.observed_source`!
                 // Verify `obs.nonce` belongs to a live OriginPing we sent, then stop proactive retries.
                 if let Some(disc) = self.origin_discovery.get_mut(&obs.admission_id) {
-                    if disc.expires_at > now_unix
+                    if disc.expires_at.is_none_or(|exp| exp > now_unix)
                         && self.registered_services.contains(&disc.service_id)
                     {
                         if let Some(sent) = disc.sent_pings.remove(&obs.nonce) {
@@ -4591,7 +4672,9 @@ impl DeviceDriver {
                     && s.pending_migration.is_none()
                     && s.path_health.direct_upgrade_probe.is_none()
                     && now >= s.path_health.upgrade_cooldown_until
-                    && s.admission.expires_at > now_unix_secs()
+                    && s.admission
+                        .expires_at
+                        .is_none_or(|exp| exp > now_unix_secs())
                     && self.is_valid_direct_candidate(candidate, Some(s.admission.relay_endpoint))
                 {
                     let active_peer = s
@@ -4628,7 +4711,7 @@ impl DeviceDriver {
     ) -> Option<[u8; DISCOVERY_NONCE_LEN]> {
         let (secret, nonce) = {
             let disc = self.caller_discovery.get_mut(admission_id)?;
-            if !disc.direct_eligible || disc.expires_at <= now_unix_secs() {
+            if !disc.direct_eligible || disc.expires_at.is_some_and(|exp| exp <= now_unix_secs()) {
                 return None;
             }
             if !valid_direct_candidate(
@@ -4724,7 +4807,9 @@ impl DeviceDriver {
                     || s.path_health.direct_upgrade_probe.is_some()
                     || s.path_health.bg_discovery_sent >= MAX_CALLER_BG_PINGS
                     || now < s.path_health.upgrade_cooldown_until
-                    || s.admission.expires_at <= now_unix_secs()
+                    || s.admission
+                        .expires_at
+                        .is_some_and(|exp| exp <= now_unix_secs())
                 {
                     return None;
                 }
@@ -4792,6 +4877,14 @@ impl DeviceDriver {
         let Ok(body) = serde_json::to_vec(&report) else {
             return;
         };
+        if self
+            .known_admissions
+            .get(admission_id)
+            .is_some_and(|n| n.expires_at.is_none())
+            || self.cancelled_admissions.contains_key(admission_id)
+        {
+            return;
+        }
         let path = format!("/relay/admissions/{admission_id}/handshakes");
         let _ = self.send_control_request(b"POST", &path, &[], Some(body), kind);
     }
@@ -4892,7 +4985,7 @@ impl DeviceDriver {
                     body,
                     reply,
                 } => {
-                    let path = format!("/services/{service_id}/admissions");
+                    let path = format!("/services/{service_id}/routes");
                     let res = self.send_control_request(
                         b"POST",
                         &path,
@@ -5251,7 +5344,10 @@ impl DeviceDriver {
         options: DialPlan,
         reply: mpsc::SyncSender<Result<AdmissionSession>>,
     ) {
-        if admission.expires_at <= now_unix_secs() {
+        if admission
+            .expires_at
+            .is_some_and(|exp| exp <= now_unix_secs())
+        {
             let _ = reply.send(Err(Error::Closed("admission has expired".into())));
             return;
         }
@@ -5713,7 +5809,11 @@ impl DeviceDriver {
                         ));
                         continue;
                     };
-                    if sess.admission.expires_at <= now_unix_secs() {
+                    if sess
+                        .admission
+                        .expires_at
+                        .is_some_and(|exp| exp <= now_unix_secs())
+                    {
                         actions.push(OutboundAction::Remove(
                             id,
                             Error::Closed("admission expired during discovery".into()),
@@ -5800,7 +5900,7 @@ impl DeviceDriver {
                             admission_id: sess.admission.admission_id.clone(),
                             hostname: sess.admission.hostname.clone(),
                             service_id: sess.admission.service_id.clone(),
-                            membership_id: None,
+                            membership_id: sess.admission.membership_id.clone(),
                             path: sess.path,
                             connection_ref: make_connection_ref(
                                 sess.path,
@@ -5862,14 +5962,22 @@ impl DeviceDriver {
                         // reaches the same peer.
                         if sess.local_verdict.get().is_none()
                             && sess.fallback_to_relay
-                            && sess.admission.expires_at > now_unix_secs()
+                            && sess
+                                .admission
+                                .expires_at
+                                .is_none_or(|exp| exp > now_unix_secs())
                         {
                             actions.push(OutboundAction::FallbackToRelay(id));
                         } else {
                             actions.push(OutboundAction::Remove(id, err));
                         }
                     } else if now >= sess.attempt_deadline {
-                        if sess.fallback_to_relay && sess.admission.expires_at > now_unix_secs() {
+                        if sess.fallback_to_relay
+                            && sess
+                                .admission
+                                .expires_at
+                                .is_none_or(|exp| exp > now_unix_secs())
+                        {
                             actions.push(OutboundAction::FallbackToRelay(id));
                         } else {
                             let label = match sess.path {
@@ -6316,6 +6424,11 @@ impl DeviceDriver {
             self.held_attempts.remove(&held_key);
             return;
         };
+        self.accept_attempt(held_key, auth);
+    }
+
+    fn accept_attempt(&mut self, held_key: HeldKey, auth: AttemptAuthorization) {
+        let admission_id = auth.admission_id.as_str();
         let Some(held) = self.held_attempts.remove(&held_key) else {
             self.report_rejected_started(&auth, "held_attempt_expired");
             return;
@@ -6323,7 +6436,7 @@ impl DeviceDriver {
         if self.origin_sessions.len() >= self.config.max_sessions
             || self.cancelled_admissions.contains_key(admission_id)
             || !self.registered_services.contains(&auth.service_id)
-            || auth.expires_at <= now_unix_secs()
+            || auth.expires_at.is_some_and(|exp| exp <= now_unix_secs())
         {
             self.report_rejected_started(&auth, "origin_rejected_attempt");
             return;
@@ -6359,7 +6472,11 @@ impl DeviceDriver {
             self.report_rejected_started(&auth, "missing_cids");
             return;
         };
-        let alpn_refs = self.config.origin_alpns();
+        let alpn_refs = if auth.auth_context.auth_method == wire::AuthMethod::Oauth {
+            vec![HTTP3_ALPN]
+        } else {
+            self.config.origin_alpns()
+        };
         let peer_key_rejected = Arc::new(AtomicBool::new(false));
         let local_verdict = Arc::new(OnceLock::new());
         let idle_ms = self.config.timeouts.idle_timeout.as_millis() as u64;
@@ -6909,6 +7026,14 @@ impl DeviceDriver {
             self.drop_origin_session_silently(id, reason);
         }
         for (id, adm_id, report) in established_reports {
+            if self
+                .origin_sessions
+                .get(&id)
+                .is_some_and(|s| s.auth.expires_at.is_none())
+            {
+                self.finish_origin_handshake(id);
+                continue;
+            }
             self.send_handshake_report(
                 &adm_id,
                 report,
@@ -6919,6 +7044,37 @@ impl DeviceDriver {
         }
         for (id, reason) in closed_sessions {
             self.close_and_remove_origin_session(id, reason);
+        }
+    }
+
+    fn finish_origin_handshake(&mut self, origin_session_id: u64) {
+        if let Some(sess) = self.origin_sessions.get_mut(&origin_session_id) {
+            if sess.state == OriginConnState::AwaitingEstablishedAck
+                && !sess.conn.is_closed()
+                && !sess.conn.is_draining()
+                && !sess.peer_key_rejected.load(Ordering::Acquire)
+            {
+                sess.state = OriginConnState::Established;
+                {
+                    let _guard = lock_recover(&sess.session_shared.incoming_streams);
+                    sess.session_shared.confirmed.store(true, Ordering::Release);
+                    sess.session_shared.confirmation_cv.notify_all();
+                }
+                if let Some(info) = sess.pending_offer_info.take() {
+                    if info.negotiated_alpn == HTTP3_ALPN
+                        && self.shared.get_h3_listener(&sess.auth.service_id).is_some()
+                    {
+                        // A session belongs to exactly one consumer.
+                        sess.dispatched_to_service_listener = true;
+                    } else {
+                        self.shared.offer_origin_session(
+                            origin_session_id,
+                            info,
+                            sess.session_shared.clone(),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -7209,10 +7365,13 @@ impl DeviceDriver {
             match notice {
                 AdmissionNotice::Admitted(admitted) => {
                     let admitted = *admitted;
+                    if admitted.expires_at.is_none() {
+                        self.cancelled_admissions.remove(&admitted.admission_id);
+                    }
                     if !self
                         .cancelled_admissions
                         .contains_key(&admitted.admission_id)
-                        && admitted.expires_at > now_unix_secs()
+                        && admitted.expires_at.is_none_or(|exp| exp > now_unix_secs())
                     {
                         let adm_id = admitted.admission_id.clone();
                         let for_disc = admitted.clone();
@@ -7450,34 +7609,7 @@ impl DeviceDriver {
             }
             ControlRequestKind::HandshakeEstablished { origin_session_id } => {
                 if status == 200 {
-                    if let Some(sess) = self.origin_sessions.get_mut(&origin_session_id) {
-                        if sess.state == OriginConnState::AwaitingEstablishedAck
-                            && !sess.conn.is_closed()
-                            && !sess.conn.is_draining()
-                            && !sess.peer_key_rejected.load(Ordering::Acquire)
-                        {
-                            sess.state = OriginConnState::Established;
-                            {
-                                let _guard = lock_recover(&sess.session_shared.incoming_streams);
-                                sess.session_shared.confirmed.store(true, Ordering::Release);
-                                sess.session_shared.confirmation_cv.notify_all();
-                            }
-                            if let Some(info) = sess.pending_offer_info.take() {
-                                if info.negotiated_alpn == HTTP3_ALPN
-                                    && self.shared.get_h3_listener(&sess.auth.service_id).is_some()
-                                {
-                                    // A session belongs to exactly one consumer.
-                                    sess.dispatched_to_service_listener = true;
-                                } else {
-                                    self.shared.offer_origin_session(
-                                        origin_session_id,
-                                        info,
-                                        sess.session_shared.clone(),
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    self.finish_origin_handshake(origin_session_id);
                 } else {
                     // Broker rejected established confirmation (e.g. grant revoked or SPKI mismatch): fail closed.
                     if let Some(sess) = self.origin_sessions.get_mut(&origin_session_id) {

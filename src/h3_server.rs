@@ -3,7 +3,7 @@
 //!
 //! Each accepted [`H3OriginRequest`] surfaces parsed HTTP/3 headers, the
 //! broker-verified [`AuthContext`] (including authoritative `membership_id`,
-//! gateway transport peer context, and standard RFC 7662 / RFC 8707 OAuth claims),
+//! transport peer context), the per-request [`OAuthDelegation`] for gateway streams,
 //! bounded streaming request body reads, prompt-flushing response writes, and
 //! immediate stream cancellation visibility.
 
@@ -236,8 +236,20 @@ impl H3OriginStreamInner {
     }
 }
 
+/// Delegation verified by the authenticated HTTP gateway for one stream.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OAuthDelegation {
+    /// OAuth client identifier.
+    pub client_id: String,
+    /// Space-separated OAuth scope.
+    pub scope: String,
+    /// Token expiration in Unix seconds.
+    pub exp: u64,
+}
+
 /// An incoming HTTP/3 request received on an admitted QUIC session.
 pub struct H3OriginRequest {
+    oauth: Option<OAuthDelegation>,
     method: String,
     path: String,
     scheme: Option<String>,
@@ -262,6 +274,11 @@ impl H3OriginRequest {
         let mut scheme: Option<String> = None;
         let mut authority: Option<String> = None;
         let mut headers = Vec::new();
+        let gateway = auth_context
+            .transport_peer
+            .as_ref()
+            .is_some_and(|p| p.role == crate::wire::TransportPeerRole::Gateway);
+        let mut claims = std::collections::HashMap::new();
 
         for h in raw {
             let name = std::str::from_utf8(h.name())
@@ -275,7 +292,13 @@ impl H3OriginRequest {
                 ":path" => path = Some(value),
                 ":scheme" => scheme = Some(value),
                 ":authority" => authority = Some(value),
-                // Admission metadata is authoritative for both gateway and native callers.
+                "x-tklink-oauth-client-id" | "x-tklink-oauth-exp" | "x-tklink-oauth-scope"
+                    if gateway =>
+                {
+                    if claims.insert(name, value).is_some() {
+                        return Err(Error::Protocol("duplicate OAuth request header".into()));
+                    }
+                }
                 other if other.starts_with("x-tklink-") || other.starts_with("x-tk-") => {}
                 other if !other.starts_with(':') => headers.push((name, value)),
                 _ => {}
@@ -285,7 +308,24 @@ impl H3OriginRequest {
         let method = method.ok_or_else(|| Error::Protocol("missing :method header".into()))?;
         let path = path.ok_or_else(|| Error::Protocol("missing :path header".into()))?;
 
+        let oauth = if gateway {
+            let missing = || Error::Protocol("invalid gateway OAuth request headers".into());
+            Some(OAuthDelegation {
+                client_id: claims
+                    .remove("x-tklink-oauth-client-id")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(missing)?,
+                scope: claims.remove("x-tklink-oauth-scope").ok_or_else(missing)?,
+                exp: claims
+                    .remove("x-tklink-oauth-exp")
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(missing)?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
+            oauth,
             method,
             path,
             scheme,
@@ -296,6 +336,11 @@ impl H3OriginRequest {
             peer_cert_der,
             inner,
         })
+    }
+
+    /// Per-request claims, available only on a gateway-authenticated connection.
+    pub fn oauth(&self) -> Option<&OAuthDelegation> {
+        self.oauth.as_ref()
     }
 
     /// Broker-verified layered authentication context for this request (derived from the
@@ -532,5 +577,48 @@ impl Drop for H3OriginRequest {
             drop(st);
             let _ = self.inner.wake.wake();
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delegation_headers_require_gateway_transport_and_a_single_complete_set() {
+        let poll = mio::Poll::new().unwrap();
+        let wake = Arc::new(Waker::new(poll.registry(), mio::Token(1)).unwrap());
+        let parse = |role: &str, headers: &[h3::Header]| {
+            let ctx = serde_json::from_value(serde_json::json!({
+                "service":"service", "membership_id":"member", "subject_id":"user",
+                "auth_method": if role=="gateway" {"oauth"} else {"mtls"},
+                "subject_kind": if role=="gateway" {"oauth_user"} else {"principal"},
+                "transport_peer":{"role":role, "spki_sha256":"ab".repeat(32)}
+            }))
+            .unwrap();
+            H3OriginRequest::from_h3_headers(
+                headers,
+                H3OriginStreamInner::new(0, true, wake.clone()),
+                "route".into(),
+                ctx,
+                vec![],
+            )
+        };
+        let mut headers = vec![
+            h3::Header::new(b":method", b"GET"),
+            h3::Header::new(b":path", b"/"),
+            h3::Header::new(b"x-tklink-oauth-client-id", b"https://example.com/client"),
+            h3::Header::new(b"x-tklink-oauth-scope", b"http offline_access"),
+        ];
+        assert!(parse("gateway", &headers).is_err());
+        headers.push(h3::Header::new(b"x-tklink-oauth-exp", b"2000000000"));
+        let native = parse("caller", &headers).unwrap();
+        assert!(native.oauth().is_none() && native.headers().is_empty());
+        let gateway = parse("gateway", &headers).unwrap();
+        assert_eq!(gateway.oauth().unwrap().exp, 2_000_000_000);
+        assert!(gateway.headers().is_empty());
+        headers.push(h3::Header::new(b"x-tklink-oauth-exp", b"2000000001"));
+        assert!(parse("gateway", &headers).is_err());
     }
 }

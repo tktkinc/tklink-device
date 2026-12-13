@@ -483,6 +483,13 @@ pub enum CallerIdentity {
         /// Owner principal UUID.
         owner_principal_id: String,
     },
+    /// Gateway acting for a member. OAuth delegation belongs to each HTTP request.
+    Gateway {
+        /// User UUID.
+        user_id: String,
+        /// Service UUID.
+        service_id: String,
+    },
     /// Version 5: OAuth-delegated HTTP/3 gateway user identity (`oauth_user`).
     OAuthUser {
         /// Effective delegated user UUID.
@@ -503,7 +510,7 @@ impl CallerIdentity {
             Self::Principal { principal_id } | Self::ServicePrincipal { principal_id, .. } => {
                 Some(principal_id)
             }
-            Self::LinkToken { .. } | Self::OAuthUser { .. } => None,
+            Self::LinkToken { .. } | Self::OAuthUser { .. } | Self::Gateway { .. } => None,
         }
     }
 
@@ -513,14 +520,17 @@ impl CallerIdentity {
             Self::ServicePrincipal {
                 acting_service_id, ..
             } => Some(acting_service_id),
-            Self::Principal { .. } | Self::LinkToken { .. } | Self::OAuthUser { .. } => None,
+            Self::Principal { .. }
+            | Self::LinkToken { .. }
+            | Self::OAuthUser { .. }
+            | Self::Gateway { .. } => None,
         }
     }
 
     /// Returns the delegated user UUID if this is an OAuth HTTP gateway identity.
     pub fn oauth_user_id(&self) -> Option<&str> {
         match self {
-            Self::OAuthUser { user_id, .. } => Some(user_id),
+            Self::OAuthUser { user_id, .. } | Self::Gateway { user_id, .. } => Some(user_id),
             Self::Principal { .. } | Self::ServicePrincipal { .. } | Self::LinkToken { .. } => None,
         }
     }
@@ -616,6 +626,10 @@ pub fn decode_identity_tlv(bytes: &[u8]) -> Result<CallerIdentity> {
                 acting_service_id,
             }
         }
+        6 => CallerIdentity::Gateway {
+            user_id: reader.non_empty_string("user_id")?,
+            service_id: reader.non_empty_string("service_id")?,
+        },
         5 => {
             let kind = reader.non_empty_string("kind")?;
             if kind != "oauth_user" {
@@ -889,7 +903,7 @@ pub struct AuthContext {
     /// the inner handshake is pinned to. `None` for `Oauth`.
     #[serde(default)]
     pub principal_key: Option<String>,
-    /// Standard RFC 7662 / RFC 8707 OAuth context (`Some` when `auth_method == Oauth`; `None` for `Mtls`).
+    /// OAuth consent metadata. Read `H3OriginRequest::oauth()` for per-request delegation.
     #[serde(default)]
     pub oauth: Option<OAuthAuthContext>,
     /// Anything else the broker attests that this SDK version does not interpret, keyed by
@@ -998,19 +1012,21 @@ pub fn parse_admission_registration_response(
     })
 }
 
-/// Reusable expiring native QUIC admission returned by `POST /services/:service/admissions`.
+/// Live peer routes returned by `POST /services/:service/routes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Admission {
+    /// Stable service membership selected by the broker.
+    pub membership_id: Option<String>,
     /// Numeric identity of the device hosting the admitted service.
     pub origin_device_service_id: u32,
-    /// 34-char lowercase hex admission identifier encoding the issuing origin node.
+    /// Live route key for discovery and cancellation.
     pub admission_id: String,
-    /// SNI / DNS hostname `<admission_id>.relay.<base>`.
+    /// Native membership SNI `<membership_id>.relay.<base>`.
     pub hostname: String,
     /// Target service UUID.
     pub service_id: String,
-    /// Expiration timestamp in Unix seconds.
-    pub expires_at: u64,
+    /// Legacy expiry in Unix seconds. Membership routes have no deadline.
+    pub expires_at: Option<u64>,
     /// Raw relay UDP endpoint advertised by the broker.
     pub advertised_relay_endpoint: SocketAddr,
     /// Effective relay UDP endpoint (falls back to `control_remote` if unspecified/port 0).
@@ -1040,10 +1056,12 @@ struct RawCandidate {
 #[derive(Deserialize)]
 struct RawAdmission {
     origin_device_service_id: std::num::NonZeroU32,
+    membership_id: Option<String>,
+    #[serde(alias = "route_key")]
     admission_id: String,
     hostname: String,
     service: String,
-    expires_at: u64,
+    expires_at: Option<u64>,
     relay_endpoint: String,
     direct_endpoint: Option<String>,
     #[serde(default)]
@@ -1071,7 +1089,11 @@ pub fn parse_admission_response(
         .trim_end_matches('.')
         .to_ascii_lowercase();
     let expected_prefix = format!("{admission_id}.relay.");
-    if !hostname.starts_with(&expected_prefix) {
+    let persistent = raw
+        .membership_id
+        .as_ref()
+        .is_some_and(|mid| !mid.is_empty() && hostname.starts_with(&format!("{mid}.relay.")));
+    if !persistent && !hostname.starts_with(&expected_prefix) {
         return Err(Error::Protocol(format!(
             "admission hostname {hostname:?} does not match admission_id {admission_id}"
         )));
@@ -1138,7 +1160,15 @@ pub fn parse_admission_response(
         admission_id,
         hostname,
         service_id,
-        expires_at: raw.expires_at,
+        membership_id: raw.membership_id,
+        expires_at: if persistent {
+            None
+        } else {
+            Some(
+                raw.expires_at
+                    .ok_or_else(|| Error::Protocol("missing expiry".into()))?,
+            )
+        },
         advertised_relay_endpoint,
         relay_endpoint,
         direct_endpoint,
@@ -1151,6 +1181,8 @@ pub fn parse_admission_response(
 /// Authenticated issuance notice delivered to an origin on the control stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedNotice {
+    /// Live native caller route. Gateways use their verified transport key.
+    pub caller_device_service_id: Option<u32>,
     /// Shared profile at admission time.
     pub member: Option<MemberProfile>,
     /// Monotonic sequence number for cursor acknowledgement.
@@ -1163,7 +1195,7 @@ pub struct AdmittedNotice {
     pub protocol: Option<String>,
     /// 34-char lowercase hex admission identifier.
     pub admission_id: String,
-    /// Expected SNI hostname `<admission_id>.relay.<base>`.
+    /// Expected membership SNI, or a legacy detached hostname.
     pub hostname: String,
     /// Target service UUID.
     pub service_id: String,
@@ -1171,8 +1203,8 @@ pub struct AdmittedNotice {
     pub membership_id: String,
     /// Owner principal UUID authenticated on the origin control connection.
     pub owner_principal_id: String,
-    /// Expiration timestamp in Unix seconds.
-    pub expires_at: u64,
+    /// Legacy expiry in Unix seconds. Membership routes have no deadline.
+    pub expires_at: Option<u64>,
     /// Expected caller subject from the control plane. Peer proof occurs during TLS.
     pub subject: AdmissionSubject,
     /// Verified layered authentication context for origin policy dispatch.
@@ -1228,6 +1260,8 @@ pub struct DiscoveryObservedNotice {
 /// incoming authenticated `TKD1` ping.
 #[derive(Debug, Clone, Serialize)]
 pub struct DiscoveryReportRequest {
+    /// Use device routes for membership discovery.
+    pub membership_route: bool,
     /// Direction of the received ping (`"caller_to_origin"` or `"origin_to_caller"`).
     pub direction: DiscoveryDirection,
     /// 24-char lowercase hex encoding of the ping's 12-byte nonce.
@@ -1436,6 +1470,7 @@ pub struct NoticesBatch {
 
 #[derive(Deserialize)]
 struct RawNoticeItem {
+    caller_device_service_id: Option<u32>,
     #[serde(default)]
     seq: u64,
     #[serde(rename = "type")]
@@ -1447,6 +1482,7 @@ struct RawNoticeItem {
     #[serde(default)]
     protocol: Option<String>,
     #[serde(default)]
+    #[serde(alias = "route_key")]
     admission_id: Option<String>,
     hostname: Option<String>,
     service: String,
@@ -1530,7 +1566,8 @@ pub fn parse_notice_event(data: &[u8]) -> Result<NoticesBatch> {
     Ok(batch)
 }
 
-const KNOWN_NOTICE_TYPES: [&str; 5] = [
+const KNOWN_NOTICE_TYPES: [&str; 6] = [
+    "membership",
     "admitted",
     "cancelled",
     "invite_redeemed",
@@ -1549,7 +1586,8 @@ fn parse_known_notice(
             Error::Protocol(format!("invalid service id in notice: {}", item.service))
         })?;
         match item.kind.as_str() {
-            "admitted" => {
+            "membership" | "admitted" => {
+                let persistent = item.kind == "membership";
                 let raw_adm_id = item.admission_id.as_deref().ok_or_else(|| {
                     Error::Protocol("missing admission_id in admitted notice".into())
                 })?;
@@ -1562,7 +1600,7 @@ fn parse_known_notice(
                     .trim_end_matches('.')
                     .to_ascii_lowercase();
                 let expected_prefix = format!("{admission_id}.relay.");
-                if !hostname.starts_with(&expected_prefix) {
+                if !persistent && !hostname.starts_with(&expected_prefix) {
                     return Err(Error::Protocol(format!(
                         "admitted notice hostname {hostname:?} disagrees with admission_id {admission_id}"
                     )));
@@ -1579,9 +1617,13 @@ fn parse_known_notice(
                     .ok_or_else(|| {
                         Error::Protocol("missing owner_principal_id in admitted notice".into())
                     })?;
-                let expires_at = item.expires_at.ok_or_else(|| {
-                    Error::Protocol("missing expires_at in admitted notice".into())
-                })?;
+                let expires_at = if persistent {
+                    None
+                } else {
+                    Some(item.expires_at.ok_or_else(|| {
+                        Error::Protocol("missing expires_at in admitted notice".into())
+                    })?)
+                };
                 let subject_kind = item.subject_kind.ok_or_else(|| {
                     Error::Protocol("missing subject_kind in admitted notice".into())
                 })?;
@@ -1594,6 +1636,25 @@ fn parse_known_notice(
                 let auth_context = item.auth_context.ok_or_else(|| {
                     Error::Protocol("missing auth_context in admitted notice".into())
                 })?;
+                if persistent {
+                    let label = match auth_context.auth_method {
+                        AuthMethod::Mtls => membership_id.clone(),
+                        AuthMethod::Oauth => {
+                            let id = auth_context
+                                .http_membership_id
+                                .clone()
+                                .unwrap_or_else(|| format!("{subject_id}.{membership_id}"));
+                            format!("{id}.http")
+                        }
+                    };
+                    if !hostname.starts_with(&format!("{label}.relay."))
+                        || auth_context.oauth.is_some()
+                    {
+                        return Err(Error::Protocol(
+                            "invalid membership hostname or connection claims".into(),
+                        ));
+                    }
+                }
                 let identity_b64 = item.identity.as_deref().ok_or_else(|| {
                     Error::Protocol("missing identity TLV in admitted notice".into())
                 })?;
@@ -1650,6 +1711,7 @@ fn parse_known_notice(
                     _ => None,
                 };
                 notices.push(AdmissionNotice::Admitted(Box::new(AdmittedNotice {
+                    caller_device_service_id: item.caller_device_service_id,
                     member: item.member,
                     seq: item.seq,
                     session_mode,
@@ -1922,7 +1984,7 @@ pub struct AttemptAuthorization {
     /// Owner principal UUID authenticated on the origin control connection.
     pub owner_principal_id: String,
     /// Admission expiry in Unix seconds.
-    pub expires_at: u64,
+    pub expires_at: Option<u64>,
     /// Authenticated caller subject derived solely from control plane.
     pub subject: AdmissionSubject,
     /// Verified layered authentication context for origin policy dispatch.
@@ -2077,7 +2139,7 @@ pub fn parse_attempt_authorization(
         service_id,
         membership_id: raw.membership_id,
         owner_principal_id: raw.owner_principal_id,
-        expires_at: raw.expires_at,
+        expires_at: Some(raw.expires_at),
         subject,
         auth_context,
         peer_spki,
@@ -2207,9 +2269,6 @@ fn validate_auth_context_envelope(
                     "oauth auth_context requires oauth_user subject_kind".into(),
                 ));
             }
-            let oauth = ctx.oauth.as_ref().ok_or_else(|| {
-                Error::Protocol("oauth auth_context missing standard oauth object".into())
-            })?;
             if ctx
                 .user_id
                 .as_deref()
@@ -2219,7 +2278,15 @@ fn validate_auth_context_envelope(
                     "oauth auth_context user_id disagrees with subject_id".into(),
                 ));
             }
-            if oauth.iss.is_empty() || oauth.sub != ctx.subject_id || oauth.client_id.is_empty() {
+            if ctx
+                .oauth
+                .as_ref()
+                .map_or(ctx.transport_peer.is_none(), |oauth| {
+                    oauth.iss.is_empty()
+                        || oauth.sub != ctx.subject_id
+                        || oauth.client_id.is_empty()
+                })
+            {
                 return Err(Error::Protocol(
                     "oauth auth_context missing required standard claims or sub mismatch".into(),
                 ));
@@ -2396,6 +2463,33 @@ fn validate_subject_tlv_and_context(
             {
                 return Err(Error::Protocol(
                     "oauth_user subject_kind requires OAuth and a gateway transport peer".into(),
+                ));
+            }
+            if let CallerIdentity::Gateway {
+                user_id,
+                service_id,
+            } = &caller_identity
+            {
+                if user_id != &subject_id
+                    || auth_context.user_id.as_ref() != Some(user_id)
+                    || service_id != expected_service
+                    || auth_context.oauth.is_some()
+                {
+                    return Err(Error::Protocol(
+                        "gateway membership identity mismatch".into(),
+                    ));
+                }
+                return Ok((
+                    identity_tlv,
+                    caller_identity,
+                    AdmissionSubject {
+                        kind: subject_kind,
+                        id: subject_id,
+                        principal_id: String::new(),
+                        acting_service_id: None,
+                        oauth: None,
+                    },
+                    auth_context,
                 ));
             }
             let oauth = auth_context.oauth.clone().ok_or_else(|| {
