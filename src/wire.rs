@@ -1390,6 +1390,20 @@ pub struct MemberProfile {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// A hint to refresh GET /v1/grants using the recipient principal's certificate.
+/// Also refresh on each bind. Delivery is best effort and grants no authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipChangedNotice {
+    /// Sequence local to this control stream.
+    pub seq: u64,
+    /// Destination service, independent of this device's binding.
+    pub service_id: String,
+    /// Generation of the affected grant.
+    pub membership_id: String,
+    /// Additional fields from the broker.
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
 /// Committed redemption of one service in an invitation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InviteRedeemedNotice {
@@ -1449,6 +1463,8 @@ impl std::fmt::Debug for UnknownNotice {
 pub enum AdmissionNotice {
     /// A notice type newer than this SDK, or a known type that failed validation.
     Unknown(Box<UnknownNotice>),
+    /// A direct grant to this principal changed.
+    MembershipChanged(Box<MembershipChangedNotice>),
     /// One invitation item was redeemed for a served service.
     InviteRedeemed(Box<InviteRedeemedNotice>),
     /// New reusable admission issued for a service owned by this origin.
@@ -1566,8 +1582,9 @@ pub fn parse_notice_event(data: &[u8]) -> Result<NoticesBatch> {
     Ok(batch)
 }
 
-const KNOWN_NOTICE_TYPES: [&str; 6] = [
+const KNOWN_NOTICE_TYPES: [&str; 7] = [
     "membership",
+    "membership_changed",
     "admitted",
     "cancelled",
     "invite_redeemed",
@@ -1769,6 +1786,24 @@ fn parse_known_notice(
                     reason: item.reason.unwrap_or_else(|| "cancelled".into()),
                     extra: item.extra,
                 })));
+            }
+            "membership_changed" => {
+                let membership_id =
+                    item.membership_id
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| {
+                            Error::Protocol(
+                                "missing membership_id in membership_changed notice".into(),
+                            )
+                        })?;
+                notices.push(AdmissionNotice::MembershipChanged(Box::new(
+                    MembershipChangedNotice {
+                        seq: item.seq,
+                        service_id,
+                        membership_id,
+                        extra: item.extra,
+                    },
+                )));
             }
             "invite_redeemed" => {
                 let invite = item.invite.ok_or_else(|| {
@@ -2811,6 +2846,21 @@ mod tests {
         assert_eq!(auth.auth_context.membership_id, sg_id);
         assert_eq!(auth.cids.len(), 1);
         assert_eq!(auth.flow, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn membership_hint_identifies_the_generation() {
+        let service = "00000000-0000-0000-0000-000000000001";
+        let mut event = serde_json::json!({"seq":42, "type":"membership_changed", "service":service,
+            "membership_id":"generation", "future":true});
+        let batch = parse_notice_event(event.to_string().as_bytes()).unwrap();
+        assert!(
+            matches!(&batch.notices[..], [AdmissionNotice::MembershipChanged(n)]
+            if n.seq == 42 && n.service_id == service && n.membership_id == "generation" && n.extra["future"] == true)
+        );
+        event["membership_id"] = "".into();
+        let batch = parse_notice_event(event.to_string().as_bytes()).unwrap();
+        assert!(matches!(&batch.notices[..], [AdmissionNotice::Unknown(_)]));
     }
 
     #[test]

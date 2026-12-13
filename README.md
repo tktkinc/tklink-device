@@ -297,7 +297,11 @@ For recent authenticated traffic on each peer path use `session.path_health()?`.
     an origin surfaces no session. Nothing is added after the handshake: report other errors
     over your own control channel. It runs on the driver thread and must not block.
   * `DeviceEndpoint::accept_notice_timeout(timeout)` surfaces ordered
-    `AdmissionNotice::{InviteRedeemed, OAuthAuthorized, Admitted, Cancelled, Unknown}` notices.
+    `AdmissionNotice::{MembershipChanged, InviteRedeemed, OAuthAuthorized, Admitted, Cancelled, Unknown}` notices.
+    `MembershipChanged` carries `seq`, `service_id` and `membership_id` for a direct grant to
+    this principal, including on caller-only bindings. Use `api_request` to read `GET /v1/grants`
+    on bind and on each hint. Verify the current allowed row and match its optional
+    `recipient_context` to the open pairing request. Hints may repeat and grant no access.
     `InviteRedeemed` carries the service, the grant request ID and `invite`, the same object
     the invite lookup returns, narrowed to that service. The SDK sends
     `tklink-invite-redeemed: 1` on device binding to enable this event for the lifetime of that

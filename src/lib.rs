@@ -81,6 +81,7 @@ pub use wire::{
     DiscoveryDirection, DiscoveryObservedNotice, DiscoveryPacket, DiscoveryPacketKind,
     DiscoveryReportRequest, DiscoveryRole, DiscoverySecret, FlowKey, HandshakeEvent,
     HandshakeReportRequest, HttpMembership, InviteRedeemedNotice, ListenerKind, MemberProfile,
-    NoticesBatch, OAuthAuthContext, OAuthAuthorizedNotice, ServiceInvite, ServiceInviteItem,
-    SessionMode, SubjectKind, SuppliedCid, TransportPeerContext, TransportPeerRole, UnknownNotice,
+    MembershipChangedNotice, NoticesBatch, OAuthAuthContext, OAuthAuthorizedNotice, ServiceInvite,
+    ServiceInviteItem, SessionMode, SubjectKind, SuppliedCid, TransportPeerContext,
+    TransportPeerRole, UnknownNotice,
 };

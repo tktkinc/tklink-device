@@ -7384,6 +7384,7 @@ impl DeviceDriver {
                     self.handle_admission_cancelled(&cancelled.admission_id, &cancelled.reason);
                 }
                 AdmissionNotice::OAuthAuthorized(_)
+                | AdmissionNotice::MembershipChanged(_)
                 | AdmissionNotice::InviteRedeemed(_)
                 | AdmissionNotice::Unknown(_) => {}
             }
