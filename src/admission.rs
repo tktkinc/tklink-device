@@ -742,6 +742,7 @@ struct DeviceShared {
     control_server_cert_der: Mutex<Option<Vec<u8>>>,
     control_is_resumed: AtomicBool,
     control_early_bind: AtomicBool,
+    deliver_early: AtomicBool,
     control_session_ticket: Mutex<Option<ControlSessionTicket>>,
     transport_stats: Mutex<TransportStats>,
     udp_recovery_signal: Mutex<Option<UdpRecoverySignal>>,
@@ -767,6 +768,7 @@ impl DeviceShared {
             control_server_cert_der: Mutex::new(None),
             control_is_resumed: AtomicBool::new(false),
             control_early_bind: AtomicBool::new(false),
+            deliver_early: AtomicBool::new(false),
             control_session_ticket: Mutex::new(None),
             transport_stats: Mutex::new(TransportStats::default()),
             udp_recovery_signal: Mutex::new(None),
@@ -943,6 +945,10 @@ struct AdmissionSessionShared {
     ticket: OnceLock<Mutex<Option<PeerTicket>>>,
     early_stream: Mutex<Option<(RelayStream, usize)>>,
     early_accepted: AtomicBool,
+    offered_early: AtomicBool,
+    handshake_complete: AtomicBool,
+    confirmed: AtomicBool,
+    confirmation_cv: Condvar,
     monitor: Arc<MonitorState>,
     closed: AtomicBool,
     close_reason: Mutex<Option<String>>,
@@ -957,6 +963,10 @@ impl AdmissionSessionShared {
             ticket: OnceLock::new(),
             early_stream: Mutex::new(None),
             early_accepted: AtomicBool::new(false),
+            offered_early: AtomicBool::new(false),
+            handshake_complete: AtomicBool::new(false),
+            confirmed: AtomicBool::new(false),
+            confirmation_cv: Condvar::new(),
             monitor: Arc::default(),
             closed: AtomicBool::new(false),
             close_reason: Mutex::new(None),
@@ -976,6 +986,7 @@ impl AdmissionSessionShared {
         let _q = lock_recover(&self.incoming_streams);
         let _hq = lock_recover(&self.incoming_h3_requests);
         self.closed.store(true, Ordering::Release);
+        self.confirmation_cv.notify_all();
         self.streams_cv.notify_all();
     }
 }
@@ -1131,7 +1142,9 @@ pub fn connect_member_with_transport(
     Ok(session)
 }
 
-/// An established native QUIC admission session (caller or origin, direct or relayed).
+/// A native QUIC admission session (caller or origin, direct or relayed).
+/// An origin that opts into early delivery can receive a provisional session.
+/// Check [`AdmissionSession::is_confirmed`] before relying on sender liveness.
 pub struct AdmissionSession {
     owned_endpoint: Option<Box<DeviceEndpoint>>,
     id: SessionHandleId,
@@ -1150,6 +1163,61 @@ impl std::fmt::Debug for AdmissionSession {
 }
 
 impl AdmissionSession {
+    /// True if the origin offered this raw session before TLS completion.
+    /// Its opening data can be replayed, even if confirmation has since arrived.
+    pub fn was_offered_early(&self) -> bool {
+        self.shared.offered_early.load(Ordering::Acquire)
+    }
+
+    /// Whether peer TLS completed successfully, independent of the broker acknowledgement.
+    pub fn is_handshake_complete(&self) -> bool {
+        self.shared.handshake_complete.load(Ordering::Acquire)
+    }
+
+    /// Wait for peer TLS Finished. The origin can still be awaiting the broker.
+    pub fn wait_handshake(&self, timeout: Duration) -> Result<()> {
+        self.wait_for(
+            &self.shared.handshake_complete,
+            timeout,
+            "peer TLS handshake",
+        )
+    }
+
+    /// On the origin, both TLS and broker confirmation have completed.
+    /// Outbound sessions are only returned after peer authentication.
+    pub fn is_confirmed(&self) -> bool {
+        self.shared.confirmed.load(Ordering::Acquire)
+    }
+
+    /// Wait for confirmation before committing work, or fail if the session closes.
+    /// A timeout leaves the session open.
+    pub fn wait_confirmed(&self, timeout: Duration) -> Result<()> {
+        self.wait_for(&self.shared.confirmed, timeout, "peer session confirmation")
+    }
+
+    fn wait_for(&self, ready: &AtomicBool, timeout: Duration, stage: &'static str) -> Result<()> {
+        let start = Instant::now();
+        let mut guard = lock_recover(&self.shared.incoming_streams);
+        while !ready.load(Ordering::Acquire) {
+            if self.is_closed() {
+                return Err(Error::Closed(
+                    self.close_reason()
+                        .unwrap_or_else(|| format!("peer closed before {stage}")),
+                ));
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(Error::Timeout(stage));
+            }
+            (guard, _) = self
+                .shared
+                .confirmation_cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        Ok(())
+    }
+
     /// Whether TLS accepted early data on this peer connection.
     pub fn early_data_accepted(&self) -> bool {
         self.shared.early_accepted.load(Ordering::Acquire)
@@ -1870,7 +1938,17 @@ impl DeviceEndpoint {
         Ok((admission, session))
     }
 
-    /// Waits for the next established and peer-verified inbound origin [`AdmissionSession`].
+    /// Allow raw peer sessions with readable 0-RTT data to reach accept_session
+    /// before TLS Finished and broker confirmation. Set before serving.
+    /// The certificate and identity come from the ticket and fresh admission.
+    /// The sender has not yet proved liveness. Early work must tolerate replay
+    /// and failed confirmation. HTTP/3 continues to require confirmation.
+    pub fn set_early_session_delivery(&self, enabled: bool) {
+        self.shared.deliver_early.store(enabled, Ordering::Release);
+    }
+
+    /// Waits for the next inbound origin session. By default sessions are confirmed.
+    /// See [`Self::set_early_session_delivery`] for replayable 0-RTT streams.
     ///
     /// Returns `Ok(None)` when the endpoint has closed.
     pub fn accept_session(&self) -> Result<Option<AdmissionSession>> {
@@ -1892,7 +1970,7 @@ impl DeviceEndpoint {
         }
     }
 
-    /// Waits up to `timeout` for the next established inbound origin [`AdmissionSession`].
+    /// Waits up to `timeout` for the next inbound origin [`AdmissionSession`].
     pub fn accept_session_timeout(&self, timeout: Duration) -> Result<Option<AdmissionSession>> {
         let deadline = Instant::now() + timeout;
         let mut queue = lock_recover(&self.shared.incoming_sessions);
@@ -5745,6 +5823,10 @@ impl DeviceDriver {
                         );
                         sess.options.ticket = None;
                         sess.options.prefix = Zeroizing::new(Vec::new());
+                        sess.session_shared
+                            .handshake_complete
+                            .store(true, Ordering::Release);
+                        sess.session_shared.confirmed.store(true, Ordering::Release);
                         sess.state = OutboundState::Established;
                         sess.path_health.last_app_activity = now;
                         if sess.path == AdmissionPath::Direct {
@@ -6502,33 +6584,48 @@ impl DeviceDriver {
                 continue;
             }
 
-            if sess.conn.is_established() {
-                while sess.conn.scids_left() > 0 {
-                    let Some(spare) = sess
-                        .spare_cids
-                        .pop_front()
-                        .or_else(|| device_cid(self.local_device_id).ok())
-                    else {
-                        break;
-                    };
-                    if sess
-                        .conn
-                        .new_scid(
-                            &quiche::ConnectionId::from_ref(&spare.cid),
-                            spare.reset_token,
-                            false,
-                        )
-                        .is_err()
-                    {
-                        break;
+            let established = sess.conn.is_established();
+            let early = !established
+                && self.shared.deliver_early.load(Ordering::Acquire)
+                && sess.conn.is_in_early_data()
+                && sess.conn.is_resumed()
+                && sess.auth.auth_context.auth_method == wire::AuthMethod::Mtls
+                && !sess.conn.application_proto().is_empty()
+                && sess.conn.application_proto() != HTTP3_ALPN
+                && !sess.conn.is_closed()
+                && !sess.conn.is_draining()
+                && sess.conn.readable().any(|sid| sid % 4 == 0);
+            if established || early || sess.session_shared.offered_early.load(Ordering::Acquire) {
+                if established {
+                    while sess.conn.scids_left() > 0 {
+                        let Some(spare) = sess
+                            .spare_cids
+                            .pop_front()
+                            .or_else(|| device_cid(self.local_device_id).ok())
+                        else {
+                            break;
+                        };
+                        if sess
+                            .conn
+                            .new_scid(
+                                &quiche::ConnectionId::from_ref(&spare.cid),
+                                spare.reset_token,
+                                false,
+                            )
+                            .is_err()
+                        {
+                            break;
+                        }
+                        sess.local_scids.push(spare.cid.clone());
+                        new_direct_scids.push((spare.cid, id));
                     }
-                    sess.local_scids.push(spare.cid.clone());
-                    new_direct_scids.push((spare.cid, id));
+                    // Drain quiche path events so server path validation/migration stays bounded.
+                    sess.session_shared.monitor.collect_events(&mut sess.conn);
                 }
-                // Drain quiche path events so server path validation/migration stays bounded.
-                sess.session_shared.monitor.collect_events(&mut sess.conn);
 
-                if sess.state == OriginConnState::Handshaking {
+                if sess.state == OriginConnState::Handshaking
+                    && sess.verified_peer_cert_der.is_none()
+                {
                     // Defense-in-depth atomic peer SPKI check before reporting established or exposing app access.
                     let expected_spki = match resolve_expected_origin_peer_spki(
                         sess.auth.auth_context.auth_method,
@@ -6587,9 +6684,26 @@ impl DeviceDriver {
                         auth_context: Some(sess.auth.auth_context.clone()),
                         expires_at: sess.auth.expires_at,
                     };
-                    sess.pending_offer_info = Some(info);
-                    sess.state = OriginConnState::AwaitingEstablishedAck;
+                    if early {
+                        sess.session_shared
+                            .offered_early
+                            .store(true, Ordering::Release);
+                        self.shared
+                            .offer_origin_session(id, info, sess.session_shared.clone());
+                    } else {
+                        sess.pending_offer_info = Some(info);
+                    }
+                }
 
+                if established && sess.state == OriginConnState::Handshaking {
+                    sess.state = OriginConnState::AwaitingEstablishedAck;
+                    {
+                        let _guard = lock_recover(&sess.session_shared.incoming_streams);
+                        sess.session_shared
+                            .handshake_complete
+                            .store(true, Ordering::Release);
+                        sess.session_shared.confirmation_cv.notify_all();
+                    }
                     let report = HandshakeReportRequest {
                         event: HandshakeEvent::Established,
                         connection_ref: sess.auth.connection_ref.clone(),
@@ -6598,14 +6712,16 @@ impl DeviceDriver {
                         flow: Some(wire::attempt_id(sess.auth.flow)),
                         client_dcid: None,
                         client_scid: None,
-                        peer_spki: Some(hex::encode(verified_spki)),
+                        peer_spki: Some(hex::encode(sess.auth.transport_spki)),
                         reason: None,
                     };
                     established_reports.push((id, sess.auth.admission_id.clone(), report));
                 }
-
-                // Only pump application streams once control acknowledged `established`.
-                if sess.state == OriginConnState::Established {
+                // One stream map survives confirmation. Never re-offer the session
+                // or copy the early prefix into a second stream.
+                if sess.state == OriginConnState::Established
+                    || sess.session_shared.offered_early.load(Ordering::Acquire)
+                {
                     if sess.conn.application_proto() == HTTP3_ALPN {
                         if sess.h3.is_none() {
                             if let Ok(h3_cfg) = h3::Config::new() {
@@ -6770,7 +6886,6 @@ impl DeviceDriver {
                     }
                 }
             }
-
             if sess.conn.is_closed() || sess.conn.is_draining() {
                 let reason =
                     classify_quic_close("origin admission session", &sess.conn).to_string();
@@ -7342,6 +7457,11 @@ impl DeviceDriver {
                             && !sess.peer_key_rejected.load(Ordering::Acquire)
                         {
                             sess.state = OriginConnState::Established;
+                            {
+                                let _guard = lock_recover(&sess.session_shared.incoming_streams);
+                                sess.session_shared.confirmed.store(true, Ordering::Release);
+                                sess.session_shared.confirmation_cv.notify_all();
+                            }
                             if let Some(info) = sess.pending_offer_info.take() {
                                 if info.negotiated_alpn == HTTP3_ALPN
                                     && self.shared.get_h3_listener(&sess.auth.service_id).is_some()

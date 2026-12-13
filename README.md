@@ -81,8 +81,7 @@ A missing ticket falls back to a full handshake.
 The prefix must be 1 to 1024 bytes on a raw stream. It can travel in the first
 flight on a resumed connection. A live connection or a full handshake uses
 ordinary stream data. The returned stream continues after the prefix. The
-application handles duplicate requests. The origin exposes streams only after
-peer authentication. A custom handshake verifier requires fresh certificate
+application handles duplicate requests. A custom handshake verifier requires fresh certificate
 verification. A changed origin process or expired ticket can also force a full
 handshake.
 
@@ -96,6 +95,34 @@ and the bound event before requesting admissions. Each protocol reopens
 streams and decides which operations to retry. Inspect `peer.current()` without
 reconnecting or call `peer.reconnect()?` if a failed peer path still looks open.
 The client does not restore origin listeners or standalone membership calls.
+
+## Receiving early streams
+
+Call `origin.set_early_session_delivery(true)` before serving to let the
+application read raw 0-RTT streams immediately. By default, `accept_session()`
+waits for TLS and the broker's established acknowledgement. HTTP/3 always waits.
+
+```rust
+origin.set_early_session_delivery(true);
+origin.serve_service(&service_id)?;
+if let Some(session) = origin.accept_session()? {
+    if let Some(stream) = session.accept_stream()? {
+        // Read replay-safe input now, or wait before processing it.
+        session.wait_confirmed(std::time::Duration::from_secs(5))?;
+        // Continue using the same stream.
+    }
+}
+```
+
+An early session has an authorized admission and a pinned ticket identity.
+Its sender may be replaying a previous first flight. `was_offered_early()`
+records how the session was delivered. Use `session.wait_handshake(timeout)?`
+to wake when peer TLS succeeds, or check `is_handshake_complete()` without
+blocking. `wait_confirmed(timeout)` and `is_confirmed()` also require the
+broker acknowledgement on the origin.
+The protocol decides whether to act immediately, buffer input, or wait.
+A timeout leaves confirmation pending. A failed handshake or rejected
+confirmation closes the session and fails its streams.
 
 ## UDP socket sharing
 
