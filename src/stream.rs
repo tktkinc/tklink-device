@@ -73,6 +73,9 @@ impl<C> CmdQueue<C> {
 
 #[derive(Default)]
 pub(crate) struct StreamBuffers {
+    // Signal the exact wait point under the buffer lock in concurrency tests.
+    #[cfg(test)]
+    waiting: Option<std::sync::mpsc::Sender<()>>,
     pub(crate) input: VecDeque<u8>,
     pub(crate) output: VecDeque<u8>,
 
@@ -331,7 +334,9 @@ pub(crate) struct StreamPumpActivity {
 
 /// Bidirectional application stream over an inner relayed QUIC connection.
 ///
-/// Implements [`std::io::Read`] and [`std::io::Write`]. The read and write halves are
+/// Both `RelayStream` and `&RelayStream` implement [`std::io::Read`] and [`std::io::Write`].
+/// Share an `Arc<RelayStream>` and use `let mut io = stream.as_ref();` on each thread.
+/// The last owner drops the stream. The read and write halves are
 /// independent (RFC 9000 §3):
 /// * Call [`RelayStream::finish`] to send a clean QUIC `FIN` on the write side while continuing
 ///   to read the peer's response until EOF.
@@ -401,6 +406,7 @@ impl RelayStream {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, msg.clone()));
         }
         b.local_fin = true;
+        self.inner.changed.notify_all();
         drop(b);
         self.inner.wake.wake()?;
         Ok(())
@@ -450,6 +456,22 @@ impl RelayStream {
 
 impl io::Read for RelayStream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        io::Read::read(&mut &*self, out)
+    }
+}
+
+impl io::Write for RelayStream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        io::Write::write(&mut &*self, bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::Write::flush(&mut &*self)
+    }
+}
+
+impl io::Read for &RelayStream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let mut b = lock_recover(&self.inner.buffers);
         loop {
             if let Some(code) = b.local_stop_code {
@@ -476,12 +498,16 @@ impl io::Read for RelayStream {
             if out.is_empty() {
                 return Ok(0);
             }
+            #[cfg(test)]
+            if let Some(waiting) = b.waiting.take() {
+                let _ = waiting.send(());
+            }
             b = wait_recover(&self.inner.changed, b);
         }
     }
 }
 
-impl io::Write for RelayStream {
+impl io::Write for &RelayStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let mut b = lock_recover(&self.inner.buffers);
         loop {
@@ -501,6 +527,10 @@ impl io::Write for RelayStream {
                 drop(b);
                 self.inner.wake.wake()?;
                 return Ok(n);
+            }
+            #[cfg(test)]
+            if let Some(waiting) = b.waiting.take() {
+                let _ = waiting.send(());
             }
             b = wait_recover(&self.inner.changed, b);
         }
@@ -580,68 +610,77 @@ mod tests {
     }
 
     #[test]
-    fn stop_reading_unblocks_reader_and_is_terminal() {
+    fn shared_stream_writes_and_finishes_while_read_is_blocked() {
         let poll = Poll::new().unwrap();
         let wake = Arc::new(Waker::new(poll.registry(), Token(1)).unwrap());
         let inner = StreamInner::new(0, wake);
-
-        let mut reader = RelayStream::new(inner.clone());
-        let stop_handle = inner.clone();
-
+        let stream = Arc::new(RelayStream::new(inner.clone()));
+        let reader = stream.clone();
+        let (waiting, blocked) = mpsc::channel();
+        lock_recover(&inner.buffers).waiting = Some(waiting);
         let (tx, rx) = mpsc::channel();
-        let read_t = thread::spawn(move || {
-            let mut buf = [0u8; 8];
-            let res = reader.read(&mut buf);
-            let _ = tx.send(res.map_err(|e| e.kind()));
-            reader
+        let read = thread::spawn(move || {
+            tx.send(reader.as_ref().read(&mut [0]).unwrap_err().kind())
+                .unwrap();
         });
+        let timeout = Duration::from_secs(2);
+        blocked.recv_timeout(timeout).unwrap();
 
-        thread::sleep(Duration::from_millis(20));
-        // Trigger stop_reading while reader is blocked on the same stream.
+        let writer = stream.clone();
+        let (done, wrote) = mpsc::channel();
+        let write = thread::spawn(move || {
+            let mut io = writer.as_ref();
+            io.write_all(b"reply").unwrap();
+            io.flush().unwrap();
+            io.finish().unwrap();
+            done.send(()).unwrap();
+        });
+        wrote.recv_timeout(timeout).unwrap();
+        write.join().unwrap();
         {
-            let mut b = lock_recover(&stop_handle.buffers);
-            b.local_stop_code = Some(42);
-            b.pending_stop_reading = Some(42);
-            b.read_error = Some("read side stopped locally with code 42".into());
-            b.input.clear();
-            stop_handle.changed.notify_all();
+            let b = lock_recover(&inner.buffers);
+            assert!(b.output.iter().copied().eq(b"reply".iter().copied()));
+            assert!(b.local_fin && !b.dropped);
         }
-
-        let first = rx
-            .recv_timeout(Duration::from_millis(300))
-            .expect("blocked reader must unblock after stop_reading");
-        assert_eq!(first, Err(io::ErrorKind::BrokenPipe));
-        let mut stream = read_t.join().unwrap();
-
-        // Subsequent read after stop_reading must also terminate immediately (never block).
-        let (tx2, rx2) = mpsc::channel();
-        let read_t2 = thread::spawn(move || {
-            let mut buf = [0u8; 8];
-            let res = stream.read(&mut buf);
-            let _ = tx2.send(res.map_err(|e| e.kind()));
-            stream
-        });
-        let second = rx2
-            .recv_timeout(Duration::from_millis(300))
-            .expect("subsequent read after stop_reading must fail immediately");
-        assert_eq!(second, Err(io::ErrorKind::BrokenPipe));
-        let mut stream = read_t2.join().unwrap();
-
-        // Write half must remain completely usable after stop_reading.
-        assert_eq!(stream.write(b"still-writable").unwrap(), 14);
-        stream.finish().unwrap();
-
-        // Also test calling RelayStream::stop_reading() directly on a fresh stream.
-        let inner2 = StreamInner::new(4, stop_handle.wake.clone());
-        let mut stream2 = RelayStream::new(inner2);
-        stream2.stop_reading(99).unwrap();
-        let mut buf = [0u8; 8];
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        stream.stop_reading(42).unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), io::ErrorKind::BrokenPipe);
+        read.join().unwrap();
         assert_eq!(
-            stream2.read(&mut buf).unwrap_err().kind(),
+            stream.as_ref().read(&mut [0]).unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
-        assert_eq!(stream2.write(b"ok").unwrap(), 2);
-        stream2.finish().unwrap();
+        drop(stream);
+        assert!(lock_recover(&inner.buffers).dropped);
+    }
+
+    #[test]
+    fn shared_reset_wakes_backpressured_writer_and_keeps_read_usable() {
+        let poll = Poll::new().unwrap();
+        let wake = Arc::new(Waker::new(poll.registry(), Token(1)).unwrap());
+        let inner = StreamInner::new(0, wake);
+        let stream = Arc::new(RelayStream::new(inner.clone()));
+        stream
+            .as_ref()
+            .write_all(&vec![0; STREAM_BUFFER_CAP])
+            .unwrap();
+        let writer = stream.clone();
+        let (waiting, blocked) = mpsc::channel();
+        lock_recover(&inner.buffers).waiting = Some(waiting);
+        let (tx, rx) = mpsc::channel();
+        let write = thread::spawn(move || {
+            tx.send(writer.as_ref().write(b"x").unwrap_err().kind())
+                .unwrap();
+        });
+        let timeout = Duration::from_secs(2);
+        blocked.recv_timeout(timeout).unwrap();
+        stream.reset(7).unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), io::ErrorKind::BrokenPipe);
+        write.join().unwrap();
+        lock_recover(&inner.buffers).input.push_back(9);
+        let mut buf = [0];
+        stream.as_ref().read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [9]);
     }
 
     #[test]
