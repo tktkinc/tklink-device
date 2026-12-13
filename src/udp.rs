@@ -46,7 +46,7 @@ impl Routes {
     fn dispatch(&self, data: &[u8], source: SocketAddr) {
         let Some(first) = data.first() else { return };
         let long = first & 0x80 != 0;
-        let initial = long && first & 0x30 == 0;
+        let initial = long && first & 0x20 == 0; // QUIC v1 Initial or 0-RTT
         let dcid = if long {
             data.get(5)
                 .and_then(|len| data.get(6..6 + usize::from(*len)))

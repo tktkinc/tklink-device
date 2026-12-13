@@ -41,6 +41,62 @@ carrying end-to-end QUIC. The origin checks the caller certificate against
 the admission key. The authorizer also restricts peer sessions to the saved
 membership and key pairs. The caller always verifies the saved origin key.
 
+## Reconnecting after sleep
+
+Keep the client and peer handles alive. Call `session()` when the protocol
+needs the peer again. A live session is reused. Only the requested closed
+peer gets a new admission and mutually authenticated peer connection.
+
+```rust
+let client = tklink_device::DeviceClient::new(config);
+let mut peer = client.connect(&service_id, b"my-protocol")?;
+// Later, after wake
+let session = peer.session()?;
+let stream = session.open_stream()?;
+```
+
+The serving SDK issues its own TLS session ticket. The caller holds it in
+memory on the logical peer. A new admission still checks current access.
+`peer.session()?` can resume peer TLS without sending early application data.
+If your protocol can handle replay, call this directly **instead of** calling
+`session()` first on wake.
+
+```rust
+let stream = peer.open_stream_with_early_data(b"GET status\n")?;
+let resumed = peer.current().monitor().snapshot()?.is_resumed();
+let accepted = peer.current().early_data_accepted();
+```
+
+To open an independent connection while keeping the original alive, use
+`peer.connect_another()?` or supply an opening message.
+
+```rust
+let (second, stream) = peer.connect_another_with_early_data(b"GET status\n")?;
+```
+
+Each peer handle offers its saved ticket once. The new handle can receive a
+fresh ticket. Check `peer.current().has_session_ticket()` for availability.
+A missing ticket falls back to a full handshake.
+
+The prefix must be 1 to 1024 bytes on a raw stream. It can travel in the first
+flight on a resumed connection. A live connection or a full handshake uses
+ordinary stream data. The returned stream continues after the prefix. The
+application handles duplicate requests. The origin exposes streams only after
+peer authentication. A custom handshake verifier requires fresh certificate
+verification. A changed origin process or expired ticket can also force a full
+handshake.
+
+The first caller after a broker disconnect reopens the shared binding with
+the last in-memory ticket. `client.endpoint()?.control_early_bind_accepted()`
+reports whether TLS accepted the early bind. Use
+`DeviceClient::new(config).with_early_bind(false)` to disable early binds while
+retaining TLS resumption. Manually captured control tickets require
+`ticket.with_early_bind(true)` to opt in. The SDK waits for authentication
+and the bound event before requesting admissions. Each protocol reopens
+streams and decides which operations to retry. Inspect `peer.current()` without
+reconnecting or call `peer.reconnect()?` if a failed peer path still looks open.
+The client does not restore origin listeners or standalone membership calls.
+
 ## UDP socket sharing
 
 Concurrent connections from the same device key to the same broker IP and
@@ -195,7 +251,7 @@ For recent authenticated traffic on each peer path use `session.path_health()?`.
     `DeviceEndpoint::connect_with_session_ticket()`) scopes tickets to `(broker_server_name,
     client_spki, server_spki)`, preserves the exact original proven server SPKI across resumption
     (falling back cleanly to a full handshake if the broker declines resumption on a retired key),
-    and never enables 0-RTT early data. The origin `authorizer` runs for both native and gateway admissions.
+    and can queue HTTP/3 setup and the bind in 0-RTT. The origin `authorizer` runs for both native and gateway admissions.
   * `DeviceConfig::handshake_verifier` is an optional check inside every peer E2E inner TLS
     handshake, on both the caller and the origin side, after the peer's key has matched the
     broker's pin. It is shown the peer's leaf certificate, any certificates the peer sent after

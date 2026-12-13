@@ -9,6 +9,7 @@
 //! admissions and, for paired devices, independently saved peer keys.
 
 mod monitor;
+mod reconnect;
 use crate::udp::UdpLane;
 use crate::{
     carrier::{
@@ -39,6 +40,8 @@ pub use monitor::{
     ConnectionError, ConnectionMonitor, ConnectionSnapshot, PathEvent, PathStats, Stats,
 };
 use quiche::h3::{self, NameValue};
+pub use reconnect::{DeviceClient, PeerConnection};
+use reconnect::{DialPlan, PeerTicket};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
@@ -53,6 +56,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+// BoringSSL ssl_early_data_reason_t exposed numerically by quiche.
+const SSL_EARLY_DATA_ACCEPTED: u32 = 2;
 const INVITE_REDEEMED_HEADER: (&[u8], &[u8]) = (b"tklink-invite-redeemed", b"1");
 
 const WAKE_TOKEN: Token = Token(1);
@@ -517,7 +522,7 @@ enum DeviceCmd {
     Dial {
         admission: Box<Admission>,
         alpn: Vec<u8>,
-        options: DialOptions,
+        options: DialPlan,
         reply: mpsc::SyncSender<Result<AdmissionSession>>,
     },
     OpenStream {
@@ -683,6 +688,7 @@ pub struct ControlSessionTicket {
     broker_server_name: String,
     client_spki: [u8; 32],
     server_spki: [u8; 32],
+    early_bind: bool,
     session_bytes: Zeroizing<Vec<u8>>,
 }
 
@@ -698,6 +704,13 @@ impl std::fmt::Debug for ControlSessionTicket {
 }
 
 impl ControlSessionTicket {
+    /// Opt into sending HTTP/3 setup and the device bind in the first flight.
+    /// Newly captured tickets default to ordinary TLS resumption.
+    pub fn with_early_bind(mut self, enabled: bool) -> Self {
+        self.early_bind = enabled;
+        self
+    }
+
     /// Lowercase normalized `devices.<base>` hostname this ticket is bound to.
     pub fn broker_server_name(&self) -> &str {
         &self.broker_server_name
@@ -728,6 +741,7 @@ struct DeviceShared {
     control_server_spki: Mutex<Option<[u8; 32]>>,
     control_server_cert_der: Mutex<Option<Vec<u8>>>,
     control_is_resumed: AtomicBool,
+    control_early_bind: AtomicBool,
     control_session_ticket: Mutex<Option<ControlSessionTicket>>,
     transport_stats: Mutex<TransportStats>,
     udp_recovery_signal: Mutex<Option<UdpRecoverySignal>>,
@@ -752,6 +766,7 @@ impl DeviceShared {
             control_server_spki: Mutex::new(None),
             control_server_cert_der: Mutex::new(None),
             control_is_resumed: AtomicBool::new(false),
+            control_early_bind: AtomicBool::new(false),
             control_session_ticket: Mutex::new(None),
             transport_stats: Mutex::new(TransportStats::default()),
             udp_recovery_signal: Mutex::new(None),
@@ -925,6 +940,9 @@ impl DeviceShared {
 }
 
 struct AdmissionSessionShared {
+    ticket: OnceLock<Mutex<Option<PeerTicket>>>,
+    early_stream: Mutex<Option<(RelayStream, usize)>>,
+    early_accepted: AtomicBool,
     monitor: Arc<MonitorState>,
     closed: AtomicBool,
     close_reason: Mutex<Option<String>>,
@@ -936,6 +954,9 @@ struct AdmissionSessionShared {
 impl AdmissionSessionShared {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            ticket: OnceLock::new(),
+            early_stream: Mutex::new(None),
+            early_accepted: AtomicBool::new(false),
             monitor: Arc::default(),
             closed: AtomicBool::new(false),
             close_reason: Mutex::new(None),
@@ -1129,6 +1150,19 @@ impl std::fmt::Debug for AdmissionSession {
 }
 
 impl AdmissionSession {
+    /// Whether TLS accepted early data on this peer connection.
+    pub fn early_data_accepted(&self) -> bool {
+        self.shared.early_accepted.load(Ordering::Acquire)
+    }
+
+    /// Whether the peer has sent a usable TLS ticket.
+    pub fn has_session_ticket(&self) -> bool {
+        self.shared
+            .ticket
+            .get()
+            .is_some_and(|slot| lock_recover(slot).is_some())
+    }
+
     /// Observe the end-to-end peer QUIC connection on either side.
     pub fn monitor(&self) -> ConnectionMonitor {
         ConnectionMonitor::new(&self.device, Some(self.id), &self.shared.monitor)
@@ -1459,7 +1493,8 @@ impl DeviceEndpoint {
     /// from the ticket's original full handshake is preserved and cross-checked against BoringSSL's
     /// restored session certificate; if the broker declines resumption (e.g. retired server key),
     /// TLS transparently completes a fresh full handshake using the broker's current certificate.
-    /// No early data (0-RTT) is sent or accepted before handshake confirmation.
+    /// With [`ControlSessionTicket::with_early_bind`], HTTP/3 setup and the bind may use 0-RTT.
+    /// Application work waits for authentication and the broker's bound event.
     pub fn connect_with_session_ticket(
         config: DeviceConfig,
         session_ticket: Option<ControlSessionTicket>,
@@ -1616,6 +1651,11 @@ impl DeviceEndpoint {
     /// TLS 1.3 session resumption.
     pub fn control_is_resumed(&self) -> bool {
         self.shared.control_is_resumed.load(Ordering::Acquire)
+    }
+
+    /// Whether TLS accepted the first-flight device bind on this connection.
+    pub fn control_early_bind_accepted(&self) -> bool {
+        self.shared.control_early_bind.load(Ordering::Acquire)
     }
 
     /// Returns the latest scoped TLS 1.3 [`ControlSessionTicket`] received from `devices.<base>`
@@ -1783,6 +1823,15 @@ impl DeviceEndpoint {
         admission: &Admission,
         alpn: &[u8],
         options: DialOptions,
+    ) -> Result<AdmissionSession> {
+        self.dial_plan(admission, alpn, options.into())
+    }
+
+    fn dial_plan(
+        &self,
+        admission: &Admission,
+        alpn: &[u8],
+        options: DialPlan,
     ) -> Result<AdmissionSession> {
         if alpn.is_empty() {
             return Err(Error::InvalidConfig(
@@ -2270,7 +2319,7 @@ struct CallerAdmissionDiscovery {
 struct OutboundAdmissionConn {
     admission: Admission,
     alpn: Vec<u8>,
-    options: DialOptions,
+    options: DialPlan,
     path: AdmissionPath,
     target_addr: SocketAddr,
     local_scids: Vec<Vec<u8>>,
@@ -2373,6 +2422,13 @@ impl DeviceDriver {
             32,
         )?;
 
+        if session_ticket
+            .as_ref()
+            .is_some_and(|ticket| ticket.early_bind)
+            && !config.device_service_id.is_empty()
+        {
+            outer_config.enable_early_data();
+        }
         let socket = UdpLane::open(
             outer_client_spki,
             config.broker_addr,
@@ -2986,6 +3042,9 @@ impl DeviceDriver {
             self.shared
                 .control_is_resumed
                 .store(false, Ordering::Release);
+            self.shared
+                .control_early_bind
+                .store(false, Ordering::Release);
             *lock_recover(&self.shared.control_server_spki) = shadow.server_spki;
             *lock_recover(&self.shared.control_server_cert_der) = shadow.server_cert_der;
             self.next_keepalive = now + self.config.timeouts.keepalive_interval;
@@ -3062,6 +3121,9 @@ impl DeviceDriver {
             {
                 self.offered_ticket_server_spki = Some(ticket.server_spki);
             }
+        }
+        if let Some(sid) = self.control_stream_sid.take() {
+            self.control_requests.remove(&sid);
         }
         self.outer = fresh_outer;
         self.outer_scid = new_scid.to_vec();
@@ -3205,6 +3267,32 @@ impl DeviceDriver {
         Ok(())
     }
 
+    fn start_control_h3(&mut self) -> Result<()> {
+        let h3_cfg = h3::Config::new()
+            .map_err(|e| Error::Http3(format!("failed to create H3 config: {e}")))?;
+        let h3_conn = h3::Connection::with_transport(&mut self.outer, &h3_cfg)
+            .map_err(|e| Error::Http3(format!("failed to create H3 connection: {e}")))?;
+        self.h3 = Some(h3_conn);
+        Ok(())
+    }
+
+    fn queue_device_bind(&mut self) -> Result<()> {
+        // The same stream carries the bind through packet loss or TLS
+        // rejection. Never issue a second PUT on the same connection.
+        if self.control_stream_sid.is_none() {
+            let path = format!("/relay/device/{}", self.config.device_service_id);
+            let sid = self.send_control_request(
+                b"PUT",
+                &path,
+                &[INVITE_REDEEMED_HEADER],
+                None,
+                ControlRequestKind::BindDevice,
+            )?;
+            self.control_stream_sid = Some(sid);
+        }
+        Ok(())
+    }
+
     fn advance_control_phase(
         &mut self,
         now: Instant,
@@ -3247,12 +3335,24 @@ impl DeviceDriver {
                 .store(resumed, Ordering::Release);
             *lock_recover(&self.shared.control_server_spki) = Some(server_spki);
             *lock_recover(&self.shared.control_server_cert_der) = Some(server_cert_der);
-            let h3_cfg = h3::Config::new()
-                .map_err(|e| Error::Http3(format!("failed to create H3 config: {e}")))?;
-            let h3_conn = h3::Connection::with_transport(&mut self.outer, &h3_cfg)
-                .map_err(|e| Error::Http3(format!("failed to create H3 connection: {e}")))?;
-            self.h3 = Some(h3_conn);
-            self.phase = ControlPhase::AwaitH3Settings;
+            if self.h3.is_none() {
+                self.start_control_h3()?;
+            }
+            // BoringSSL ssl_early_data_accepted. A resumed handshake alone is
+            // insufficient evidence that the server accepted the early flight.
+            if self.control_stream_sid.is_some()
+                && self.outer.early_data_reason() == SSL_EARLY_DATA_ACCEPTED
+            {
+                self.shared
+                    .control_early_bind
+                    .store(true, Ordering::Release);
+            }
+            if self.control_stream_sid.is_some() {
+                self.phase = ControlPhase::BindingDevice;
+                self.outer_deadline = now + self.config.timeouts.control_request;
+            } else {
+                self.phase = ControlPhase::AwaitH3Settings;
+            }
         }
 
         if self.phase == ControlPhase::AwaitH3Settings
@@ -3264,15 +3364,7 @@ impl DeviceDriver {
             if self.config.device_service_id.is_empty() {
                 self.phase = ControlPhase::Ready;
             } else {
-                let path = format!("/relay/device/{}", self.config.device_service_id);
-                let sid = self.send_control_request(
-                    b"PUT",
-                    &path,
-                    &[INVITE_REDEEMED_HEADER],
-                    None,
-                    ControlRequestKind::BindDevice,
-                )?;
-                self.control_stream_sid = Some(sid);
+                self.queue_device_bind()?;
                 self.phase = ControlPhase::BindingDevice;
                 self.outer_deadline = now + self.config.timeouts.control_request;
             }
@@ -3306,6 +3398,7 @@ impl DeviceDriver {
             broker_server_name: normalize_sni_host(&self.config.broker_server_name),
             client_spki: self.outer_client_spki,
             server_spki,
+            early_bind: false,
             session_bytes: Zeroizing::new(raw.to_vec()),
         });
     }
@@ -3357,6 +3450,32 @@ impl DeviceDriver {
     }
 
     fn receive_unrouted_initial(&mut self, from: SocketAddr, datagram: &mut [u8]) {
+        // A separate early packet can only follow an existing Initial.
+        // It never creates admission state or extends its deadline.
+        if datagram.first().is_some_and(|b| b & 0xf0 == 0xd0) {
+            let Ok(header) = wire::parse_quic_header(datagram, 0) else {
+                return;
+            };
+            if header.version != Some(1) || datagram.len() > wire::MAX_RELAY_DATAGRAM_LEN {
+                return;
+            }
+            if let Some(&id) = self
+                .direct_origin_by_initial
+                .get(&(from, header.dcid.clone()))
+            {
+                self.receive_direct_origin_existing(id, from, datagram);
+            } else if let Some(held) = self.held_attempts.get_mut(&HeldKey::Direct {
+                client_addr: from,
+                initial_dcid: header.dcid,
+            }) {
+                if held.frames.len() < MAX_FIRST_FLIGHT_DATAGRAMS
+                    && header.scid.as_ref() == Some(&held.initial_scid)
+                {
+                    held.frames.push(datagram.to_vec());
+                }
+            }
+            return;
+        }
         if let Ok(hdr) = wire::validate_first_flight_initial(datagram) {
             if let Some(&existing_id) = self.direct_origin_by_initial.get(&(from, hdr.dcid.clone()))
             {
@@ -5051,7 +5170,7 @@ impl DeviceDriver {
         &mut self,
         admission: Admission,
         alpn: Vec<u8>,
-        options: DialOptions,
+        options: DialPlan,
         reply: mpsc::SyncSender<Result<AdmissionSession>>,
     ) {
         if admission.expires_at <= now_unix_secs() {
@@ -5347,7 +5466,7 @@ impl DeviceDriver {
         &self,
         admission: Admission,
         alpn: Vec<u8>,
-        options: DialOptions,
+        mut options: DialPlan,
         path: AdmissionPath,
         target_addr: SocketAddr,
         fallback_to_relay: bool,
@@ -5413,7 +5532,13 @@ impl DeviceDriver {
             MAX_STREAMS_PER_SESSION as u64,
             16,
         )?;
-        let conn = quiche::connect(
+        let ticket = options.ticket.take().filter(|ticket| {
+            self.config.handshake_verifier.is_none() && ticket.origin == admission.origin_spki
+        });
+        if ticket.is_some() && !options.prefix.is_empty() {
+            cfg.enable_early_data();
+        }
+        let mut conn = quiche::connect(
             Some(&admission.hostname),
             &quiche::ConnectionId::from_ref(&local_scid),
             self.local_addr,
@@ -5421,6 +5546,10 @@ impl DeviceDriver {
             &mut cfg,
         )
         .map_err(|e| Error::Quic(format!("failed to create admission QUIC client: {e}")))?;
+        if let Some(ticket) = ticket {
+            // An unusable ticket leaves quiche on the normal handshake path.
+            let _ = conn.set_session(&ticket.bytes);
+        }
         let initial_dcid = conn.destination_id().as_ref().to_vec();
         let mut path_health = PathHealth::new(now, options.strategy);
         if self.carrier.is_some() {
@@ -5484,6 +5613,18 @@ impl DeviceDriver {
         for (&id, sess) in &mut self.outbound_sessions {
             if let Some(conn) = &mut sess.conn {
                 Self::retire_cid_routes(conn, &mut sess.local_scids, &mut self.cid_routes);
+                if conn.is_established()
+                    && sess.confirmed_1rtt
+                    && self.config.handshake_verifier.is_none()
+                    && sess.session_shared.ticket.get().is_none()
+                {
+                    if let Some(raw) = conn.session().filter(|raw| !raw.is_empty()) {
+                        let _ = sess.session_shared.ticket.set(Mutex::new(Some(PeerTicket {
+                            origin: sess.admission.origin_spki,
+                            bytes: Zeroizing::new(raw.to_vec()),
+                        })));
+                    }
+                }
             }
             match sess.state {
                 OutboundState::Discovering => {
@@ -5598,6 +5739,12 @@ impl DeviceDriver {
                             auth_context: None,
                             expires_at: sess.admission.expires_at,
                         };
+                        sess.session_shared.early_accepted.store(
+                            conn.early_data_reason() == SSL_EARLY_DATA_ACCEPTED,
+                            Ordering::Release,
+                        );
+                        sess.options.ticket = None;
+                        sess.options.prefix = Zeroizing::new(Vec::new());
                         sess.state = OutboundState::Established;
                         sess.path_health.last_app_activity = now;
                         if sess.path == AdmissionPath::Direct {
@@ -6171,6 +6318,24 @@ impl DeviceDriver {
             return;
         };
 
+        // Resumed TLS skips the certificate callback. If an application
+        // installed a verifier, always require a full proof on this side.
+        if self.config.handshake_verifier.is_none()
+            && auth.auth_context.auth_method == wire::AuthMethod::Mtls
+        {
+            if let Ok(key) = reconnect::ticket_key(
+                self.config.effective_serving_identity().leaf_cert_der(),
+                &expected_peer_spki,
+                &auth.service_id,
+                &auth.membership_id,
+                &alpn_refs,
+            ) {
+                if server_cfg.set_ticket_key(&key[..]).is_ok() {
+                    server_cfg.enable_early_data();
+                }
+            }
+        }
+
         let local_to = match auth.path {
             AdmissionPath::Direct => self.local_addr,
             AdmissionPath::Relay => self.config.broker_addr,
@@ -6395,6 +6560,10 @@ impl DeviceDriver {
                         silent_drops.push((id, "peer_key_mismatch"));
                         continue;
                     };
+                    sess.session_shared.early_accepted.store(
+                        sess.conn.early_data_reason() == SSL_EARLY_DATA_ACCEPTED,
+                        Ordering::Release,
+                    );
                     sess.verified_peer_cert_der = Some(peer_cert_der.clone());
 
                     let info = AdmissionSessionInfo {
@@ -6750,6 +6919,9 @@ impl DeviceDriver {
     // ------------------------------------------------------------------------
 
     fn poll_h3(&mut self) -> Result<()> {
+        if self.phase == ControlPhase::OuterHandshake {
+            return Ok(());
+        }
         let Some(h3) = self.h3.as_mut() else {
             return Ok(());
         };
@@ -7223,6 +7395,16 @@ impl DeviceDriver {
                         self.pending_udp.push_back((info.to, pkt.to_vec()));
                     }
                     outer_emitted += 1;
+                    // quiche derives early write keys while emitting the Initial.
+                    if self.phase == ControlPhase::OuterHandshake
+                        && self.offered_ticket_server_spki.is_some()
+                        && self.h3.is_none()
+                        && self.outer.is_in_early_data()
+                        && !self.config.device_service_id.is_empty()
+                    {
+                        self.start_control_h3()?;
+                        self.queue_device_bind()?;
+                    }
                 }
                 Err(quiche::Error::Done) => break,
                 Err(e) => return Err(Error::Quic(format!("device outer send error: {e}"))),
@@ -7272,6 +7454,27 @@ impl DeviceDriver {
                             }
                         } else {
                             self.pending_udp.push_back((info.to, pkt.to_vec()));
+                        }
+                        // The Initial installs the 0-RTT write key. Track
+                        // stream zero before any peer response can arrive.
+                        if conn.is_in_early_data()
+                            && sess.next_client_stream_id == 0
+                            && !sess.options.prefix.is_empty()
+                        {
+                            if let Ok(n) = conn.stream_send(0, &sess.options.prefix, false) {
+                                if n > 0 {
+                                    let inner = StreamInner::new(0, self.shared.wake.clone());
+                                    sess.streams.insert(
+                                        0,
+                                        TrackedStream {
+                                            inner: inner.clone(),
+                                        },
+                                    );
+                                    sess.next_client_stream_id = 4;
+                                    *lock_recover(&sess.session_shared.early_stream) =
+                                        Some((RelayStream::new(inner), n));
+                                }
+                            }
                         }
                         emitted += 1;
                     }
@@ -7924,6 +8127,7 @@ mod tests {
             broker_server_name: "devices.tktk.link".into(),
             client_spki: client_a,
             server_spki: server_1,
+            early_bind: false,
             session_bytes: Zeroizing::new(vec![1, 2, 3]),
         };
 
