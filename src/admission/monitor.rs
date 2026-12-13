@@ -78,6 +78,15 @@ impl ConnectionSnapshot {
     pub fn stats(&self) -> &Stats {
         &self.stats
     }
+    pub(super) fn active_rtt(&self) -> Option<Duration> {
+        if self.retired || self.closed || self.draining || self.timed_out {
+            return None;
+        }
+        let path = self.path_stats().find(|path| path.active)?;
+        // quiche initializes rtt with a default before any ACK provides a sample.
+        path.min_rtt.map(|_| path.rtt)
+    }
+
     pub fn path_stats(&self) -> impl Iterator<Item = &PathStats> {
         self.paths.iter()
     }
@@ -167,5 +176,37 @@ impl ConnectionMonitor {
             Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::Timeout("connection monitor")),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(closed()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn active_rtt_excludes_the_initial_estimate_and_retired_paths() {
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        let conn = quiche::connect(
+            None,
+            &quiche::ConnectionId::from_ref(&[1; 16]),
+            "127.0.0.1:1234".parse().unwrap(),
+            "127.0.0.1:4321".parse().unwrap(),
+            &mut config,
+        )
+        .unwrap();
+        let mut snapshot = ConnectionSnapshot::capture(&conn, false);
+        assert_eq!(snapshot.active_rtt(), None);
+        let snapshot = Arc::make_mut(&mut snapshot);
+        let path = snapshot.paths.iter_mut().find(|p| p.active).unwrap();
+        path.min_rtt = Some(Duration::from_millis(5));
+        path.rtt = Duration::from_millis(17);
+        let mut inactive = path.clone();
+        inactive.active = false;
+        inactive.rtt = Duration::from_millis(80);
+        snapshot.paths.insert(0, inactive);
+        assert_eq!(snapshot.active_rtt(), Some(Duration::from_millis(17)));
+        snapshot.retired = true;
+        assert_eq!(snapshot.active_rtt(), None);
     }
 }

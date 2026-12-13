@@ -184,6 +184,12 @@ initial path. Query `current_path()` again after migration for the live
 
 ## Monitoring QUIC connections
 
+`session.rtt()` returns the smoothed end-to-end round-trip time as
+`Option<Duration>` for the active direct or relayed path. It returns `None`
+until that path has a sample, after disconnect, or if the driver cannot
+provide a snapshot. This passive read sends no packets. An idle session can
+retain an old estimate, so a value alone does not establish reachability.
+
 Use `session.monitor()` for peer QUIC or `endpoint.monitor()` for broker
 control QUIC. Clone the monitor to observe it from another thread. A monitor
 keeps the final snapshot available without keeping a connection open.

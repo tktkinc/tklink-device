@@ -1229,6 +1229,19 @@ impl AdmissionSession {
             .is_some_and(|slot| lock_recover(slot).is_some())
     }
 
+    /// Smoothed end-to-end RTT on the active direct or relayed peer path.
+    ///
+    /// Returns `None` before the first measurement, after shutdown, or if the
+    /// driver cannot supply a snapshot. An idle peer's last estimate can be stale.
+    /// This makes one synchronous driver query without probing or reconnecting.
+    /// Call outside synchronous driver callbacks.
+    pub fn rtt(&self) -> Option<Duration> {
+        if self.is_closed() {
+            return None;
+        }
+        self.monitor().snapshot().ok()?.active_rtt()
+    }
+
     /// Observe the end-to-end peer QUIC connection on either side.
     pub fn monitor(&self) -> ConnectionMonitor {
         ConnectionMonitor::new(&self.device, Some(self.id), &self.shared.monitor)
