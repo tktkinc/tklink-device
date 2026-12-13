@@ -159,7 +159,7 @@ pub fn expected_ws_accept(ws_key: &str) -> String {
     input.extend_from_slice(WS_GUID);
     STANDARD.encode(sha1(&input))
 }
-pub fn upgrade_request(host: &str, ws_key: &str) -> Vec<u8> {
+fn upgrade_request(host: &str, ws_key: &str, protocol: &str) -> Vec<u8> {
     format!(
         "GET /connect HTTP/1.1\r\n\
          Host: {host}\r\n\
@@ -167,7 +167,7 @@ pub fn upgrade_request(host: &str, ws_key: &str) -> Vec<u8> {
          Upgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Key: {ws_key}\r\n\
-         Sec-WebSocket-Protocol: {SUBPROTOCOL}\r\n\r\n"
+         Sec-WebSocket-Protocol: {protocol}\r\n\r\n"
     )
     .into_bytes()
 }
@@ -236,7 +236,11 @@ fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
 }
 
 /// Validates a `101 Switching Protocols` response for RFC 6455 WebSocket upgrade.
-pub fn validate_ws_upgrade_response(head: &HttpResponseHead, ws_key: &str) -> Result<()> {
+fn validate_ws_upgrade_response(
+    head: &HttpResponseHead,
+    ws_key: &str,
+    protocol: &str,
+) -> Result<()> {
     if head.status != 101 {
         return Err(Error::Protocol(format!(
             "WebSocket upgrade rejected with HTTP {}",
@@ -271,7 +275,7 @@ pub fn validate_ws_upgrade_response(head: &HttpResponseHead, ws_key: &str) -> Re
         .headers
         .get("sec-websocket-protocol")
         .map(String::as_str)
-        != Some(SUBPROTOCOL)
+        != Some(protocol)
         || head.headers.contains_key("sec-websocket-extensions")
     {
         return Err(Error::Protocol(
@@ -490,12 +494,37 @@ pub(crate) fn connect(config: &ConnectConfig, io: &mut CarrierIo) -> Result<()> 
     } else {
         format!("{}:{}", config.server_name, config.addr.port())
     };
-    write_all_deadline(&mut stream, &upgrade_request(&host, &key), deadline)?;
+    let protocol = if config.membership.is_some() {
+        "tklink.admission.v1"
+    } else {
+        SUBPROTOCOL
+    };
+    write_all_deadline(
+        &mut stream,
+        &upgrade_request(&host, &key, protocol),
+        deadline,
+    )?;
     let head = read_http_head_deadline(&mut stream, deadline)?;
-    validate_ws_upgrade_response(&head, &key)?;
+    validate_ws_upgrade_response(&head, &key, protocol)?;
     let mut decoder = WsClientDecoder::new();
     let mut events = decoder.feed(&head.trailing)?;
     let mut rx = [0u8; 4096];
+    if let Some(mid) = &config.membership {
+        let request = serde_json::json!({"membership_id":mid}).to_string();
+        write_all_deadline(
+            &mut stream,
+            &encode_ws_client_frame(1, request.as_bytes())?,
+            deadline,
+        )?;
+        while events.is_empty() {
+            let n = read_chunk_deadline(&mut stream, &mut rx, deadline)?;
+            events = decoder.feed(rx.get(..n).unwrap_or_default())?;
+        }
+        match events.remove(0) {
+            WsEvent::Text(body) => io.receive_control(body)?,
+            _ => return Err(Error::Protocol("membership admission rejected".into())),
+        }
+    }
     let mut writer = FrameWriter::default();
     let mut poll = mio::Poll::new()?;
     let mut interest = mio::Interest::READABLE;
@@ -508,6 +537,9 @@ pub(crate) fn connect(config: &ConnectConfig, io: &mut CarrierIo) -> Result<()> 
         let mut progress = false;
         for event in events.drain(..) {
             match event {
+                WsEvent::Text(_) if config.membership.is_some() => {
+                    return Err(Error::Protocol("unexpected admission response".into()));
+                }
                 WsEvent::Text(text) => io.receive_control(
                     STANDARD
                         .decode(text)

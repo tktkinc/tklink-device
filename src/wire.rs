@@ -1173,7 +1173,7 @@ pub struct AdmittedNotice {
     pub owner_principal_id: String,
     /// Expiration timestamp in Unix seconds.
     pub expires_at: u64,
-    /// Authenticated caller subject derived solely from control plane.
+    /// Expected caller subject from the control plane. Peer proof occurs during TLS.
     pub subject: AdmissionSubject,
     /// Verified layered authentication context for origin policy dispatch.
     pub auth_context: AuthContext,

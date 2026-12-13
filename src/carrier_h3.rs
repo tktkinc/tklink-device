@@ -1,12 +1,13 @@
-//! An outer HTTP/3 WebTransport session dedicated to one device carrier.
+//! Native membership introductions and WebTransport over HTTP/3.
 
 use crate::carrier::{CarrierIo, ConnectConfig};
 use crate::error::classify_quic_close;
 use crate::tls::{build_client_quic_config, random_bytes};
+use crate::udp::UdpLane;
 use crate::{Error, Result};
 use quiche::h3::NameValue;
 use std::io::ErrorKind;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 const ENABLE_WT: u64 = 0x2b603742;
@@ -29,27 +30,33 @@ fn h3_error(e: quiche::h3::Error) -> Error {
     Error::Http3(format!("WebTransport: {e}"))
 }
 
-pub(crate) fn connect(config: &ConnectConfig, io: &mut CarrierIo) -> Result<()> {
+pub(crate) fn connect(config: &ConnectConfig, io: &mut CarrierIo, native: bool) -> Result<()> {
     let mut config_quic = build_client_quic_config(
         &config.trust,
-        Some(&config.identity),
+        config.membership.is_none().then_some(&config.identity),
         &[b"h3"],
         120_000,
         4,
         8,
         8,
     )?;
-    config_quic.enable_dgram(true, BATCH, BATCH);
+    if !native {
+        config_quic.enable_dgram(true, BATCH, BATCH);
+    }
     config_quic.set_max_send_udp_payload_size(1350);
-    let scid = random_bytes::<16>()?;
-    let socket = UdpSocket::bind(if config.addr.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    })?;
-    socket.connect(config.addr)?;
-    socket.set_nonblocking(true)?;
+    let mut scid = random_bytes::<16>()?;
+    // Short headers have no CID length. Keep the H3 CID distinct from the
+    // 0xe0 / 0xe1 device routes sharing this native UDP socket.
+    if let Some(first) = scid.first_mut() {
+        *first &= 0x7f;
+    }
+    let mut keepalive = Instant::now() + Duration::from_secs(10);
+    let socket = UdpLane::open(config.identity.spki_sha256()?, config.addr, None, false)?;
+    socket.register(&scid);
     let local = socket.local_addr()?;
+    if native {
+        io.set_native_addr(local);
+    }
     let mut quic = quiche::connect(
         Some(&config.server_name),
         &quiche::ConnectionId::from_ref(&scid),
@@ -62,23 +69,39 @@ pub(crate) fn connect(config: &ConnectConfig, io: &mut CarrierIo) -> Result<()> 
     let mut session: Option<Session> = None;
     let mut wire = vec![0u8; MAX_PACKET];
     let mut held_udp: Option<Vec<u8>> = None;
+    let mut held_peer = None;
     loop {
         if io.is_closed() {
             let _ = quic.close(true, 0x100, b"");
             if let Ok((size, _)) = quic.send(&mut wire) {
-                socket.send(prefix(&wire, size)?)?;
+                socket.send_to(prefix(&wire, size)?, config.addr)?;
             }
             return Ok(());
         }
         if quic.is_closed() || quic.is_draining() {
-            return Err(classify_quic_close("WebTransport", &quic));
+            return Err(classify_quic_close("HTTP/3 broker", &quic));
         }
         if !session.as_ref().is_some_and(|s| s.established) && Instant::now() >= deadline {
-            return Err(Error::Timeout("WebTransport negotiation"));
+            return Err(Error::Timeout("HTTP/3 negotiation"));
         }
         for _ in 0..BATCH {
-            match socket.recv(&mut wire) {
-                Ok(size) => {
+            match socket.recv_from(&mut wire) {
+                Ok((_, from)) if from != config.addr => continue,
+                Ok((size, _)) => {
+                    if native && session.as_ref().is_some_and(|s| s.established) {
+                        let packet = prefix(&wire, size)?;
+                        let offset = if packet.first().is_some_and(|b| b & 0x80 != 0) {
+                            6
+                        } else {
+                            1
+                        };
+                        if matches!(packet.get(offset), Some(0xe0 | 0xe1)) {
+                            if size <= crate::carrier::MAX_PACKET {
+                                io.receive_peer(packet.to_vec())?;
+                            }
+                            continue;
+                        }
+                    }
                     let meta = quiche::RecvInfo {
                         from: config.addr,
                         to: local,
@@ -97,11 +120,13 @@ pub(crate) fn connect(config: &ConnectConfig, io: &mut CarrierIo) -> Result<()> 
         }
         if quic.is_established() && session.is_none() {
             if quic.application_proto() != b"h3" {
-                return Err(Error::Http3("wrong WebTransport ALPN".into()));
+                return Err(Error::Http3("wrong broker ALPN".into()));
             }
             let mut cfg = quiche::h3::Config::new().map_err(h3_error)?;
-            cfg.set_additional_settings(vec![(ENABLE_WT, 1), (WT_SESSIONS, 1)])
-                .map_err(h3_error)?;
+            if !native {
+                cfg.set_additional_settings(vec![(ENABLE_WT, 1), (WT_SESSIONS, 1)])
+                    .map_err(h3_error)?;
+            }
             let h3 = quiche::h3::Connection::with_transport(&mut quic, &cfg).map_err(h3_error)?;
             session = Some(Session {
                 h3,
@@ -114,7 +139,28 @@ pub(crate) fn connect(config: &ConnectConfig, io: &mut CarrierIo) -> Result<()> 
             });
         }
         if let Some(session) = session.as_mut() {
-            session.drive(&mut quic, io, &config.server_name, config.addr)?;
+            if native {
+                session.drive_native(&mut quic, io, config, &socket)?;
+                if Instant::now() >= keepalive {
+                    let _ = quic.send_ack_eliciting();
+                    keepalive = Instant::now() + Duration::from_secs(10);
+                }
+                for _ in 0..BATCH {
+                    let Some(packet) = held_peer.take().or_else(|| io.next_peer()) else {
+                        break;
+                    };
+                    match socket.send_to(&packet, config.addr) {
+                        Ok(_) => io.sent_packet(),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            held_peer = Some(packet);
+                            break;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            } else {
+                session.drive(&mut quic, io, &config.server_name, config.addr)?;
+            }
         }
         // Keep exactly one datagram on kernel backpressure. The socket is connected
         // to the chosen relay, so an unrelated UDP sender cannot feed this carrier.
@@ -128,7 +174,7 @@ pub(crate) fn connect(config: &ConnectConfig, io: &mut CarrierIo) -> Result<()> 
                     Err(e) => return Err(Error::Quic(e.to_string())),
                 }
             };
-            match socket.send(bytes) {
+            match socket.send_to(bytes, config.addr) {
                 Ok(_) => held_udp = None,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     held_udp = Some(bytes.to_vec());
@@ -146,6 +192,85 @@ pub(crate) fn connect(config: &ConnectConfig, io: &mut CarrierIo) -> Result<()> 
 }
 
 impl Session {
+    fn drive_native(
+        &mut self,
+        conn: &mut quiche::Connection,
+        io: &mut CarrierIo,
+        config: &ConnectConfig,
+        socket: &UdpLane,
+    ) -> Result<()> {
+        if !self.requested {
+            let mid = config.membership.as_deref().ok_or_else(invalid_length)?;
+            let headers = [
+                (":method", "POST"),
+                (":scheme", "https"),
+                (":authority", &config.server_name),
+                (":path", "/connect"),
+                ("tklink-membership", mid),
+            ]
+            .map(|(k, v)| quiche::h3::Header::new(k.as_bytes(), v.as_bytes()));
+            match self.h3.send_request(conn, &headers, true) {
+                Ok(0) => self.requested = true,
+                Ok(_) => return Err(Error::Protocol("unexpected introduction stream".into())),
+                Err(quiche::h3::Error::StreamBlocked) => return Ok(()),
+                Err(e) => return Err(h3_error(e)),
+            }
+        }
+        loop {
+            use quiche::h3::{Error as H3Error, Event};
+            match self.h3.poll(conn) {
+                Ok((0, Event::Headers { list, .. })) if !self.accepted => {
+                    let status = list
+                        .iter()
+                        .find(|h| h.name() == b":status")
+                        .and_then(|h| std::str::from_utf8(h.value()).ok())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    if status != 200 {
+                        return Err(Error::BrokerRejected {
+                            status,
+                            code: None,
+                            message: Some("native membership introduction".into()),
+                        });
+                    }
+                    self.accepted = true;
+                }
+                Ok((0, Event::Data)) if self.accepted => {
+                    let mut buf = [0; crate::carrier::MAX_PACKET];
+                    loop {
+                        match self.h3.recv_body(conn, 0, &mut buf) {
+                            Ok(0) | Err(H3Error::Done) => break,
+                            Ok(n) if self.control_in.len() + n <= buf.len() => {
+                                self.control_in.extend_from_slice(prefix(&buf, n)?)
+                            }
+                            Ok(_) => return Err(invalid_length()),
+                            Err(e) => return Err(h3_error(e)),
+                        }
+                    }
+                }
+                Ok((0, Event::Finished)) if self.accepted && !self.established => {
+                    #[derive(serde::Deserialize)]
+                    struct Route {
+                        caller_device_service_id: u32,
+                    }
+                    let route: Route = serde_json::from_slice(&self.control_in)
+                        .map_err(|e| Error::Protocol(e.to_string()))?;
+                    socket.bind_route(route.caller_device_service_id);
+                    self.established = true;
+                    io.receive_control(std::mem::take(&mut self.control_in))?;
+                }
+                Ok((_, Event::PriorityUpdate)) => (),
+                Ok(_) => {
+                    return Err(Error::Protocol(
+                        "unexpected native introduction event".into(),
+                    ));
+                }
+                Err(H3Error::Done) => return Ok(()),
+                Err(e) => return Err(h3_error(e)),
+            }
+        }
+    }
+
     fn drive(
         &mut self,
         conn: &mut quiche::Connection,

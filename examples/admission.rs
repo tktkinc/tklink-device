@@ -9,7 +9,7 @@
 //!   --broker-ca /path/to/broker-ca.pem \
 //!   --cert /path/to/origin.crt \
 //!   --key /path/to/origin.key \
-//!   --device-service <own-service-uuid> \
+//!   --device-service <service-uuid> \
 //!   --alpn my-app/1 \
 //!   --service <service-uuid>
 //! ```
@@ -62,7 +62,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut key: Option<String> = None;
     let mut device_service_id = None;
     let mut alpn: Option<String> = None;
-    let mut services: Vec<String> = Vec::new();
+    let mut service = None;
     let mut strategy = DialStrategy::DirectFirstThenRelay;
     let mut message = String::from("hello from tklink-device native admission");
     let mut repeat: usize = 1;
@@ -79,7 +79,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--key" => key = Some(val),
             "--alpn" => alpn = Some(val),
             "--device-service" => device_service_id = Some(val),
-            "--service" => services.push(val),
+            "--service" if service.is_none() => service = Some(val),
+            "--service" => return Err("use one --service per connection".into()),
             "--strategy" => {
                 strategy = match val.as_str() {
                     "direct-first" => DialStrategy::DirectFirstThenRelay,
@@ -94,9 +95,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if services.is_empty() {
-        return Err("at least one --service <uuid> is required".into());
-    }
+    let service = service.ok_or("--service <uuid> is required")?;
 
     let alpn_bytes = alpn.ok_or("--alpn <protocol> is required")?.into_bytes();
     let broker_trust = match broker_ca {
@@ -125,22 +124,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     match mode.as_str() {
         "serve" => {
-            for svc in &services {
-                let reg = endpoint.serve_service(svc)?;
-                println!(
-                    "serving service={} created={} local={} observed={} admissions={}",
-                    reg.service_id,
-                    reg.created,
-                    endpoint.local_addr(),
-                    reg.endpoint,
-                    reg.admissions
-                );
-            }
+            let reg = endpoint.serve_service(&service)?;
+            println!(
+                "serving service={} created={} local={} observed={} admissions={}",
+                reg.service_id,
+                reg.created,
+                endpoint.local_addr(),
+                reg.endpoint,
+                reg.admissions
+            );
             while let Some(session) = endpoint.accept_session()? {
                 let info = session.info().clone();
                 println!(
-                    "accepted admission={} service={} path={:?} peer={} subject={:?}",
-                    info.admission_id, info.service_id, info.path, info.peer_addr, info.subject
+                    "accepted admission={} service={} broker={:?} path={:?} peer={} subject={:?}",
+                    info.admission_id,
+                    info.service_id,
+                    session.broker_transport(),
+                    session.current_path()?,
+                    info.peer_addr,
+                    info.subject
                 );
                 thread::spawn(move || {
                     while let Ok(Some(mut stream)) = session.accept_stream() {
@@ -158,10 +160,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "dial" => {
-            let service = services
-                .first()
-                .ok_or("at least one --service <uuid> is required")?;
-            let admission = endpoint.admit(service)?;
+            let admission = endpoint.admit(&service)?;
             println!(
                 "admitted id={} hostname={} direct={:?} relay={} expires_at={}",
                 admission.admission_id,
@@ -181,8 +180,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 )?;
                 println!(
-                    "connected[{attempt}] path={:?} peer={} local={} broker_direct={:?} alpn={}",
-                    session.info().path,
+                    "connected[{attempt}] broker={:?} path={:?} peer={} local={} broker_direct={:?} alpn={}",
+                    session.broker_transport(),
+                    session.current_path()?,
                     session.info().peer_addr,
                     session.info().local_addr,
                     session.info().broker_direct_endpoint,

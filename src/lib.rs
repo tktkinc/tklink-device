@@ -3,6 +3,10 @@
 //!
 //! Use [`connect`] to open a peer session in one call, including broker setup and admission.
 //!
+//! Use [`AdmissionSession::monitor`] for an end-to-end peer connection or
+//! [`DeviceEndpoint::monitor`] for the independent broker control connection.
+//! [`ConnectionMonitor::snapshot`] reads quiche state and counters in one driver call.
+//!
 //! # Architecture
 //!
 //! ## Native QUIC Admissions & OAuth HTTP/3 Gateway (`DeviceEndpoint`, recommended)
@@ -40,12 +44,15 @@
 //! and inner admission/gateway TLS always verify the peer certificate and SPKI pin.
 
 pub mod admission;
+pub use admission::HostConnection;
+pub use http;
 pub mod carrier;
 mod carrier_h2;
 mod carrier_h3;
 mod carrier_wss;
 pub mod error;
 pub mod h3_server;
+mod udp;
 
 pub mod stream;
 pub mod stun;
@@ -53,9 +60,11 @@ pub mod tls;
 pub mod wire;
 
 pub use admission::{
-    AdmissionAuthorizer, AdmissionRole, AdmissionSession, AdmissionSessionInfo,
-    ControlSessionTicket, DeviceConfig, DeviceEndpoint, DeviceTimeouts, DialOptions, DialStrategy,
-    H3ServiceListener, HandshakePeer, HandshakeVerifier, PathHealthSnapshot, connect,
+    AdmissionAuthorizer, AdmissionRole, AdmissionSession, AdmissionSessionInfo, ConnectionError,
+    ConnectionMonitor, ConnectionSnapshot, ControlSessionTicket, DeviceConfig, DeviceEndpoint,
+    DeviceTimeouts, DialOptions, DialStrategy, H3ServiceListener, HandshakePeer, HandshakeVerifier,
+    PathEvent, PathHealthSnapshot, PathStats, Stats, connect, connect_member,
+    connect_member_with_transport, paired_members,
 };
 pub use carrier::{CarrierConfig, ControlTransport, TransportPreference, TransportStats};
 pub use error::{Error, Result};

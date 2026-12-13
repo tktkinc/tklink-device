@@ -29,6 +29,11 @@ pub enum TransportPreference {
     WebTransportH2Only,
     WebSocketOnly,
 }
+pub(crate) const FALLBACKS: [ControlTransport; 3] = [
+    ControlTransport::WebTransportH3,
+    ControlTransport::WebTransportH2,
+    ControlTransport::WebSocket,
+];
 impl TransportPreference {
     pub(crate) fn pinned_carrier(self) -> Option<ControlTransport> {
         match self {
@@ -86,6 +91,7 @@ pub(crate) struct ConnectConfig {
     pub addr: SocketAddr,
     pub server_name: String,
     pub identity: TlsIdentity,
+    pub membership: Option<String>,
     pub trust: TrustRoots,
     pub timeout: Duration,
 }
@@ -96,7 +102,9 @@ impl ConnectConfig {
         // Start with an empty store so a private CA configuration replaces OS roots.
         builder.set_cert_store_builder(boring::x509::store::X509StoreBuilder::new().map_err(tls)?);
         self.trust.apply_to(&mut builder)?;
-        self.identity.apply_to(&mut builder)?;
+        if self.membership.is_none() {
+            self.identity.apply_to(&mut builder)?;
+        }
         builder.set_verify(SslVerifyMode::PEER);
         builder.set_alpn_protos(alpn).map_err(tls)?;
         Ok(builder.build())
@@ -160,11 +168,13 @@ struct State {
     worker_waker: Option<Waker>,
     error: Option<Error>,
     stats: TransportStats,
+    native_addr: Option<SocketAddr>,
 }
 pub(crate) struct CarrierIo {
     state: Arc<Mutex<State>>,
     waker: Arc<Waker>,
     ready: Option<mpsc::SyncSender<Result<()>>>,
+    waiting_for_member: bool,
 }
 impl CarrierIo {
     pub fn register_network_poll(&mut self, poll: &mio::Poll) -> Result<()> {
@@ -172,7 +182,13 @@ impl CarrierIo {
         lock_recover(&self.state).worker_waker = Some(waker);
         Ok(())
     }
+    pub fn set_native_addr(&self, addr: SocketAddr) {
+        lock_recover(&self.state).native_addr = Some(addr);
+    }
     pub fn connected(&mut self) {
+        if self.waiting_for_member {
+            return;
+        }
         if let Some(tx) = self.ready.take() {
             let _ = tx.send(Ok(()));
         }
@@ -190,7 +206,12 @@ impl CarrierIo {
         Some(p)
     }
     pub fn receive_control(&mut self, p: Vec<u8>) -> Result<()> {
-        self.receive(CarrierLane::Control, p)
+        self.receive(CarrierLane::Control, p)?;
+        if self.waiting_for_member {
+            self.waiting_for_member = false;
+            self.connected();
+        }
+        Ok(())
     }
     pub fn receive_peer(&mut self, p: Vec<u8>) -> Result<()> {
         self.receive(CarrierLane::Data, p)
@@ -264,7 +285,67 @@ impl Carrier {
         transport: ControlTransport,
         waker: Arc<Waker>,
     ) -> Result<Self> {
+        Self::open_inner(device, cfg, transport, waker, None)
+    }
+    // Retry only before an admission is received. A peer rejection or
+    // pairing mismatch must never restart the handshake on another carrier.
+    pub fn open_member(
+        device: &DeviceConfig,
+        mid: &str,
+        cfg: &CarrierConfig,
+        preference: TransportPreference,
+        waker: Arc<Waker>,
+    ) -> Result<Self> {
+        let mut choices = VecDeque::new();
+        if preference == TransportPreference::Auto {
+            choices.push_back(ControlTransport::Http3);
+            choices.extend(FALLBACKS);
+        } else {
+            choices.push_back(
+                preference
+                    .pinned_carrier()
+                    .unwrap_or(ControlTransport::Http3),
+            );
+        }
+        loop {
+            let transport = choices
+                .pop_front()
+                .ok_or(Error::Timeout("membership negotiation"))?;
+            let mut attempt = cfg.clone();
+            if transport == ControlTransport::Http3 {
+                attempt.addr = None;
+                if preference == TransportPreference::Auto {
+                    attempt.connect_timeout = cfg.udp_fallback_timeout;
+                }
+            }
+            match Self::open_inner(
+                device,
+                &attempt,
+                transport,
+                waker.clone(),
+                Some(mid.to_owned()),
+            ) {
+                Err(
+                    e @ (Error::InvalidConfig(_)
+                    | Error::BrokerRejected {
+                        status: 401 | 403 | 429,
+                        ..
+                    }),
+                ) => return Err(e),
+                Err(_) if !choices.is_empty() => continue,
+                result => return result,
+            }
+        }
+    }
+    fn open_inner(
+        device: &DeviceConfig,
+        cfg: &CarrierConfig,
+        transport: ControlTransport,
+        waker: Arc<Waker>,
+        membership: Option<String>,
+    ) -> Result<Self> {
         let config = ConnectConfig {
+            membership,
             addr: cfg.addr.unwrap_or(device.broker_addr),
             server_name: device.broker_server_name.clone(),
             identity: device.device_identity.clone(),
@@ -278,23 +359,38 @@ impl Carrier {
             },
             ..Default::default()
         }));
+        if let Some(mid) = &config.membership {
+            if matches!(
+                transport,
+                ControlTransport::WebTransportH2 | ControlTransport::WebTransportH3
+            ) {
+                let mut record = vec![0];
+                record.extend_from_slice(b"TKM1");
+                record.extend_from_slice(mid.as_bytes());
+                lock_recover(&state).tx.control.push_back(record);
+            }
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         let mut io = CarrierIo {
             state: state.clone(),
             waker,
             ready: Some(tx),
+            waiting_for_member: config.membership.is_some(),
         };
         thread::Builder::new()
             .name("tklink-device-carrier".into())
             .spawn(move || {
                 let result = match transport {
                     ControlTransport::WebTransportH3 => {
-                        crate::carrier_h3::connect(&config, &mut io)
+                        crate::carrier_h3::connect(&config, &mut io, false)
                     }
                     ControlTransport::WebTransportH2 => {
                         crate::carrier_h2::connect(&config, &mut io)
                     }
                     ControlTransport::WebSocket => crate::carrier_wss::connect(&config, &mut io),
+                    ControlTransport::Http3 if config.membership.is_some() => {
+                        crate::carrier_h3::connect(&config, &mut io, true)
+                    }
                     ControlTransport::Http3 => Err(Error::InvalidConfig(
                         "native UDP during carrier selection".into(),
                     )),
@@ -315,6 +411,9 @@ impl Carrier {
             Ok(Err(e)) => Err(e),
             Err(_) => Err(Error::Timeout("carrier negotiation")),
         }
+    }
+    pub fn native_addr(&self) -> Option<SocketAddr> {
+        lock_recover(&self.state).native_addr
     }
     pub fn stats_snapshot(&self) -> TransportStats {
         lock_recover(&self.state).stats.clone()
@@ -369,6 +468,7 @@ impl Carrier {
                 state,
                 waker: Arc::new(Waker::new(poll.registry(), mio::Token(0))?),
                 ready: None,
+                waiting_for_member: false,
             },
         ))
     }

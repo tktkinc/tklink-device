@@ -17,6 +17,112 @@ binds the device, requests an admission, and tries direct QUIC with relay fallba
 Closing or dropping the session shuts down that connection. To share a running
 device across calls, use `device.admit_and_dial(service_id, alpn)`.
 
+## Paired relay connections
+
+Exchange the membership UUID and the two public key IDs during pairing.
+Use `identity.spki_sha256()?` to get each ID. Store the peer’s ID locally.
+
+```rust
+// Origin, before DeviceEndpoint::connect and serve_service
+origin_config.authorizer = Some(tklink_device::paired_members([
+    (membership_id.clone(), saved_caller_key_id),
+])?);
+
+// Standalone caller
+let session = tklink_device::connect_member(
+    broker_addr, devices_host, broker_trust, caller_identity,
+    &membership_id, saved_origin_key_id, b"my-app/1",
+)?;
+```
+
+The caller needs a principal membership and its matching private key.
+The membership UUID can be reused. Each call opens a separate relay path
+carrying end-to-end QUIC. The origin checks the caller certificate against
+the admission key. The authorizer also restricts peer sessions to the saved
+membership and key pairs. The caller always verifies the saved origin key.
+
+## UDP socket sharing
+
+Concurrent connections from the same device key to the same broker IP and
+port share one UDP socket in a process. This includes independent endpoints,
+native paired calls and WebTransport over HTTP/3. Each connection keeps its
+own authentication, routes and idle timer. Closing one leaves others running.
+The final close releases the port. A new network or NAT can change the public
+port even while the local socket remains open.
+
+## HTTP/3 requests
+
+The device bind is a long-lived HTTP/3 request. A bound endpoint can issue
+management requests on other streams over the selected transport.
+
+```rust
+use tklink_device::{HostConnection, http::Request};
+
+let list = || Request::get("/v1/services").body(Vec::new());
+let response = device.api_request(list()?)?;
+
+// A different authority has its own TLS handshake on the same UDP port.
+let api = HostConnection::connect(&config, "api.tktk.link")?;
+let response = api.request(list()?)?;
+```
+
+Use the same configured edge address and device key for each hostname.
+`HostConnection` uses native HTTP/3 and can present the configured identity
+if the named server requests it. It does not bind a device. Supply an
+origin-form URI and buffer responses up to 128 KiB. The SDK sets the authority
+and content length. For management calls that need the device carrier
+fallbacks, use `device.api_request`.
+
+## Transport and peer path
+
+Both `connect` and `connect_member` try native HTTP/3 over UDP, WebTransport
+over HTTP/3, WebTransport over HTTP/2 and finally WSS. Use
+`connect_member_with_transport` to pin a transport or adjust timeouts.
+Selection happens during setup. Paired sessions stay on the selected relay
+transport. A bound device can also recover UDP after falling back.
+
+```rust
+let transport = session.broker_transport();
+let path = session.current_path()?;
+println!("Broker {transport:?}, peer {path:?}");
+```
+
+`ControlTransport::Http3` means native UDP to the broker. A peer session
+can still be relayed over that transport. `session.info().path` records the
+initial path. Query `current_path()` again after migration for the live
+`AdmissionPath::Direct` or `AdmissionPath::Relay` on either endpoint.
+
+## Monitoring QUIC connections
+
+Use `session.monitor()` for peer QUIC or `endpoint.monitor()` for broker
+control QUIC. Clone the monitor to observe it from another thread. A monitor
+keeps the final snapshot available without keeping a connection open.
+
+```rust
+let monitor = session.monitor();
+let conn = monitor.snapshot()?;
+println!("sent {} received {}", conn.stats().sent, conn.stats().recv);
+for path in conn.path_stats().filter(|p| p.active) {
+    println!("peer {} RTT {:?} lost {}", path.peer_addr, path.rtt, path.lost);
+}
+while let Some(event) = monitor.path_event_next() {
+    println!("{event:?}");
+}
+```
+
+Each snapshot records quiche's handshake, resumption, draining, closure,
+idle timeout, local and peer errors and next timer. Read a new snapshot
+for each sample. A live read makes one synchronous driver request, so
+avoid calling it inside a driver callback. Clones consume the same bounded
+queue of the 64 most recent path events. Broker connection counters restart
+when control moves to a new QUIC connection.
+
+`monitor.is_closed()` and `conn.retired` indicate that the SDK stopped driving
+the connection. The final quiche snapshot can still be draining. Check
+`conn.is_timed_out()`, `conn.local_error()` and `conn.peer_error()` for the
+transport's view of shutdown. `conn.timeout()` includes internal timers.
+For recent authenticated traffic on each peer path use `session.path_health()?`.
+
 ## What this crate implements
 
 ### Native QUIC Admissions (`DeviceEndpoint` — recommended)
@@ -25,7 +131,7 @@ device across calls, use `device.admit_and_dial(service_id, alpn)`.
   * Multiplexes one authenticated `devices.<base>` HTTP/3 control connection, outbound caller
     QUIC sessions, and inbound origin QUIC sessions over a
     **single bound UDP port**.
-  * Requires `DeviceConfig::device_service_id`, the UUID of a service owned by the device principal (or named in its acting-service certificate). The control connection becomes ready after the broker accepts `PUT /relay/device/<uuid>`. Serving an application still requires `serve_service`.
+  * Requires `DeviceConfig::device_service_id`, the UUID of a service owned by the device principal (or named in its acting-service certificate). The control connection becomes ready after the broker accepts `PUT /relay/device/<uuid>`. Call `serve_service` with that same UUID. Open a separate endpoint to serve another UUID, even when both have the same owner.
   * The caller generates a fresh 17-byte source CID per dial. Its bootstrap CID contains the caller and origin numeric device service IDs plus eight random bytes. Each rotated CID contains its own device service ID plus twelve fresh random bytes.
   * Uses ordinary unmodified QUIC v1 handshakes with stock client Initial DCIDs and
     `<admission_id>.relay.<base>` SNI — no custom TLS extensions, no preannounced or hashed
@@ -41,7 +147,7 @@ device across calls, use `device.admit_and_dial(service_id, alpn)`.
   * Authenticates the origin via normal TLS 1.3 certificate proof pinned to `origin_spki`
     learned from authenticated control (never trusting SNI or a shared wildcard secret).
 * **Origin serving (`serve_service` / `accept_session` / `cancel_admission`)**:
-  * Registers services with `PUT /services/<id>/relay` and reads its notices
+  * Registers the bound service with `PUT /services/<id>/relay` and reads its notices
     from the control stream, the open response to the device bind (fail-closed on `notices_overflow`).
   * Inspects incoming ClientHello SNI before sending anything, using BoringSSL's early
     ClientHello callback (`set_select_certificate_callback`, which holds the handshake with
@@ -64,7 +170,7 @@ device across calls, use `device.admit_and_dial(service_id, alpn)`.
     via `AdmissionSession::migrate_to_path(target, timeout)`.
   * **Rebind limits**: the origin learns its validated external endpoint
     (`DeviceEndpoint::observed_endpoint`) from the broker's `PUT /services/:id/relay` response
-    (cleared when all services are unregistered). Because `devices.<base>` does not push
+    (cleared when the service is unregistered). Because `devices.<base>` does not push
     unsolicited NAT rebind notifications back to the origin, an upstream NAT rebind transparent
     to the origin's local UDP socket updates the broker's `admission.direct_endpoint`
     immediately while the origin's observed endpoint refreshes on the next idempotent
@@ -159,7 +265,7 @@ let device = DeviceEndpoint::connect(DeviceConfig {
 device.serve_service("a8824611-c79e-4c37-b280-9c477a1bb550")?;
 
 // Or admit and dial another service (direct-first + fresh relayed fallback) on the SAME socket:
-let admission = device.admit("a8824611-c79e-4c37-b280-9c477a1bb550")?;
+let admission = device.admit("b83e55ba-7cd1-4903-862a-da7705494c60")?;
 let session = device.dial(&admission, b"my-app/1")?;
 let mut stream = session.open_stream()?;
 stream.write_all(b"ping")?;

@@ -5,10 +5,11 @@
 //! Native QUIC
 //! admissions use ordinary unmodified QUIC v1 handshakes with stock client Initial DCIDs and
 //! `<admission_id>.relay.<base>` SNI. Both sides authenticate each other via normal TLS 1.3
-//! mutual certificate proof pinned to the SHA-256 SPKI fingerprints learned solely from
-//! authenticated `devices.<base>` control messages—never trusting SNI for identity and never
-//! inventing custom TLS extensions.
+//! mutual certificate proof pinned to SHA-256 SPKI fingerprints from authenticated
+//! admissions and, for paired devices, independently saved peer keys.
 
+mod monitor;
+use crate::udp::UdpLane;
 use crate::{
     carrier::{
         Carrier, CarrierConfig, CarrierLane, ControlTransport, TransportPreference, TransportStats,
@@ -32,12 +33,16 @@ use crate::{
         normalize_service_id, relay_domain_from_devices_host,
     },
 };
-use mio::{Events, Interest, Poll, Token, Waker, net::UdpSocket};
+use mio::{Events, Poll, Token, Waker};
+use monitor::MonitorState;
+pub use monitor::{
+    ConnectionError, ConnectionMonitor, ConnectionSnapshot, PathEvent, PathStats, Stats,
+};
 use quiche::h3::{self, NameValue};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -50,7 +55,6 @@ use zeroize::Zeroizing;
 
 const INVITE_REDEEMED_HEADER: (&[u8], &[u8]) = (b"tklink-invite-redeemed", b"1");
 
-const SOCK_TOKEN: Token = Token(0);
 const WAKE_TOKEN: Token = Token(1);
 const LOCAL_CID_LEN: usize = 16;
 // The local control SCID is 16 bytes. Keep its prefix disjoint from the 17-byte
@@ -169,6 +173,25 @@ const BG_DISCOVERY_BACKOFF_MAX_MS: u64 = 4_000;
 ///
 /// Applies to every admitted transport peer, including the HTTP gateway.
 pub type AdmissionAuthorizer = Arc<dyn Fn(&AdmittedNotice) -> bool + Send + Sync>;
+
+/// Restrict inbound peer QUIC to the membership IDs and caller SPKI hashes
+/// saved during pairing. The TLS handshake independently verifies possession.
+/// Gateway OAuth sessions use their own authorization policy.
+pub fn paired_members(
+    pairs: impl IntoIterator<Item = (String, [u8; 32])>,
+) -> Result<AdmissionAuthorizer> {
+    let mut pins = std::collections::HashMap::new();
+    for (id, key) in pairs {
+        if pins.insert(normalize_service_id(&id)?, key).is_some() {
+            return Err(Error::InvalidConfig("duplicate paired membership".into()));
+        }
+    }
+    Ok(Arc::new(move |notice| {
+        pins.get(&notice.membership_id)
+            .zip(notice.peer_spki.as_ref())
+            .is_some_and(|(pin, peer)| constant_time_eq_32(pin, peer))
+    }))
+}
 
 /// The peer of an inner (device-to-device) handshake, as a [`HandshakeVerifier`] sees it.
 #[derive(Debug)]
@@ -405,9 +428,9 @@ pub struct AdmissionSessionInfo {
     pub hostname: String,
     /// Target service UUID.
     pub service_id: String,
-    /// The caller's membership of the service (present on origin sessions).
+    /// The caller's membership of the service (present on origin and paired caller sessions).
     pub membership_id: Option<String>,
-    /// Transport path used by this connection (`Direct` or `Relay`).
+    /// Initial path. Use [`AdmissionSession::current_path`] after migration.
     pub path: AdmissionPath,
     /// Unique per-QUIC-attempt reference identifier.
     pub connection_ref: String,
@@ -462,7 +485,18 @@ enum SessionHandleId {
     Origin(u64),
 }
 
+type HttpReply = mpsc::SyncSender<Result<http::Response<Vec<u8>>>>;
+
 enum DeviceCmd {
+    Request {
+        request: Box<http::Request<Vec<u8>>>,
+        reply: HttpReply,
+        deadline: Instant,
+    },
+    Snapshot {
+        session: Option<SessionHandleId>,
+        reply: mpsc::SyncSender<Arc<ConnectionSnapshot>>,
+    },
     ServeService {
         service_id: String,
         reply: mpsc::SyncSender<Result<AdmissionRegistration>>,
@@ -686,6 +720,7 @@ impl ControlSessionTicket {
 }
 
 struct DeviceShared {
+    monitor: Arc<MonitorState>,
     wake: Arc<Waker>,
     close_requested: AtomicBool,
     closed: AtomicBool,
@@ -710,6 +745,7 @@ impl DeviceShared {
     fn new(wake: Arc<Waker>) -> Arc<Self> {
         Arc::new(Self {
             wake,
+            monitor: Arc::default(),
             close_requested: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             close_reason: Mutex::new(None),
@@ -815,6 +851,9 @@ impl DeviceShared {
         let drained = lock_recover(&self.cmds).close_and_drain(reason);
         for cmd in drained {
             match cmd {
+                DeviceCmd::Request { reply, .. } => {
+                    let _ = reply.send(Err(Error::Closed(reason.to_owned())));
+                }
                 DeviceCmd::ServeService { reply, .. } => {
                     let _ = reply.send(Err(Error::Closed(reason.to_owned())));
                 }
@@ -842,7 +881,7 @@ impl DeviceShared {
                 DeviceCmd::PathHealth { reply, .. } => {
                     let _ = reply.send(Err(Error::Closed(reason.to_owned())));
                 }
-                DeviceCmd::CloseSession { .. } => {}
+                DeviceCmd::Snapshot { .. } | DeviceCmd::CloseSession { .. } => {}
             }
         }
     }
@@ -886,6 +925,7 @@ impl DeviceShared {
 }
 
 struct AdmissionSessionShared {
+    monitor: Arc<MonitorState>,
     closed: AtomicBool,
     close_reason: Mutex<Option<String>>,
     incoming_streams: Mutex<VecDeque<RelayStream>>,
@@ -896,6 +936,7 @@ struct AdmissionSessionShared {
 impl AdmissionSessionShared {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            monitor: Arc::default(),
             closed: AtomicBool::new(false),
             close_reason: Mutex::new(None),
             incoming_streams: Mutex::new(VecDeque::new()),
@@ -935,6 +976,140 @@ pub fn connect(config: DeviceConfig, service_id: &str, alpn: &[u8]) -> Result<Ad
     Ok(session)
 }
 
+/// Opens a relay-only peer QUIC session over native UDP, WebTransport or WSS.
+/// Supply the origin SPKI SHA-256 saved during pairing. The membership
+/// selects the expected caller key at the origin. No device bind is sent.
+pub fn connect_member(
+    broker_addr: SocketAddr,
+    broker_server_name: &str,
+    broker_trust: TrustRoots,
+    identity: TlsIdentity,
+    membership_id: &str,
+    origin_spki: [u8; 32],
+    alpn: &[u8],
+) -> Result<AdmissionSession> {
+    connect_member_with_transport(
+        broker_addr,
+        broker_server_name,
+        broker_trust,
+        identity,
+        membership_id,
+        origin_spki,
+        alpn,
+        CarrierConfig::default(),
+        TransportPreference::Auto,
+    )
+}
+
+/// Like [`connect_member`], with explicit transport preference and fallback settings.
+/// The native attempt uses `broker_addr`. Carrier overrides apply to fallback listeners.
+#[allow(clippy::too_many_arguments)]
+pub fn connect_member_with_transport(
+    broker_addr: SocketAddr,
+    broker_server_name: &str,
+    broker_trust: TrustRoots,
+    identity: TlsIdentity,
+    membership_id: &str,
+    origin_spki: [u8; 32],
+    alpn: &[u8],
+    cfg: CarrierConfig,
+    preference: TransportPreference,
+) -> Result<AdmissionSession> {
+    if alpn.is_empty() || alpn.len() > 255 {
+        return Err(Error::InvalidConfig("ALPN must be 1 to 255 bytes".into()));
+    }
+    let mid = normalize_service_id(membership_id)?;
+    let config = DeviceConfig {
+        device_service_id: String::new(),
+        broker_addr,
+        broker_server_name: broker_server_name.to_owned(),
+        broker_trust,
+        device_identity: identity,
+        serving_identity: None,
+        inner_alpns: vec![],
+        authorizer: None,
+        handshake_verifier: None,
+        max_pending_attempts: 1,
+        max_sessions: 1,
+        timeouts: DeviceTimeouts::default(),
+    };
+    let domain = config.validate()?;
+    let poll = Poll::new()?;
+    let wake = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
+    let shared = DeviceShared::new(wake.clone());
+    let carrier = Carrier::open_member(&config, &mid, &cfg, preference, wake)?;
+    let Some((CarrierLane::Control, body)) = carrier.next_received()? else {
+        return Err(Error::Protocol("missing admission".into()));
+    };
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        membership_id: String,
+        service: String,
+        caller_device_service_id: u32,
+    }
+    let reply: Reply = serde_json::from_slice(&body).map_err(|e| Error::Protocol(e.to_string()))?;
+    let mut admission = wire::parse_admission_response(&body, &reply.service, broker_addr)?;
+    if reply.membership_id != mid
+        || reply.caller_device_service_id < 0x80000000
+        || !constant_time_eq_32(&origin_spki, &admission.origin_spki)
+    {
+        return Err(Error::Protocol(
+            "paired membership or origin key mismatch".into(),
+        ));
+    }
+    admission.direct_candidates.clear();
+    admission.direct_endpoint = None;
+    admission.discovery_secret = None;
+    admission.relay_endpoint = broker_addr;
+    let control_timeout = config.timeouts.control_request;
+    let mut driver = DeviceDriver::new(
+        config,
+        domain,
+        None,
+        TransportPreference::Http3Only,
+        None,
+        poll,
+        shared.clone(),
+    )?;
+    if let Some(local) = carrier.native_addr() {
+        driver.local_addr = local;
+    }
+    driver.carrier = Some(carrier);
+    driver.sync_transport_stats();
+    driver.local_device_id = Some(reply.caller_device_service_id);
+    driver.phase = ControlPhase::Ready;
+    let local_addr = driver.local_addr;
+    let thread = thread::Builder::new()
+        .name("tklink-member".into())
+        .spawn(move || {
+            let reason = driver
+                .member_loop()
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "member closed".into());
+            driver.shared.close_cmds(&reason);
+            driver.close_outbound(&reason);
+            driver.shared.mark_closed(reason);
+        })?;
+    let endpoint = DeviceEndpoint {
+        local_addr,
+        control_timeout,
+        shared,
+        thread: Mutex::new(Some(thread)),
+    };
+    let mut session = endpoint.dial_with_options(
+        &admission,
+        alpn,
+        DialOptions {
+            strategy: DialStrategy::RelayOnly,
+            ..Default::default()
+        },
+    )?;
+    session.info.membership_id = Some(mid);
+    session.owned_endpoint = Some(Box::new(endpoint));
+    Ok(session)
+}
+
 /// An established native QUIC admission session (caller or origin, direct or relayed).
 pub struct AdmissionSession {
     owned_endpoint: Option<Box<DeviceEndpoint>>,
@@ -954,9 +1129,28 @@ impl std::fmt::Debug for AdmissionSession {
 }
 
 impl AdmissionSession {
+    /// Observe the end-to-end peer QUIC connection on either side.
+    pub fn monitor(&self) -> ConnectionMonitor {
+        ConnectionMonitor::new(&self.device, Some(self.id), &self.shared.monitor)
+    }
+
     /// Returns verified session metadata, peer SPKI/cert, path, and authenticated subject.
     pub fn info(&self) -> &AdmissionSessionInfo {
         &self.info
+    }
+
+    /// Current transport between this endpoint and the broker, even on a direct peer path.
+    pub fn broker_transport(&self) -> ControlTransport {
+        lock_recover(&self.device.transport_stats).transport
+    }
+
+    /// Live peer path, including migrations since the initial `info().path`.
+    pub fn current_path(&self) -> Result<AdmissionPath> {
+        Ok(if self.path_health()?.active_is_relay {
+            AdmissionPath::Relay
+        } else {
+            AdmissionPath::Direct
+        })
     }
 
     /// Opens a new locally initiated bidirectional QUIC stream on this session.
@@ -1182,6 +1376,54 @@ impl Drop for AdmissionSession {
     }
 }
 
+/// An HTTP/3 connection to another Tklink hostname at the configured edge.
+/// Each authority has its own TLS handshake. The UDP port is shared with
+/// simultaneous device connections using the same key and edge address.
+pub struct HostConnection(DeviceEndpoint);
+
+impl HostConnection {
+    /// Use the configured identity if the server requests a client certificate.
+    /// No device bind or origin registration is performed.
+    pub fn connect(config: &DeviceConfig, hostname: &str) -> Result<Self> {
+        let domain = config.validate()?;
+        let base = domain
+            .strip_prefix("relay.")
+            .ok_or_else(|| Error::InvalidConfig("missing base domain".into()))?;
+        let host = hostname.trim_end_matches('.').to_ascii_lowercase();
+        if (host != base && !host.ends_with(&format!(".{base}")))
+            || host.len() > 253
+            || host.split('.').any(|s| {
+                s.is_empty()
+                    || s.len() > 63
+                    || s.starts_with('-')
+                    || s.ends_with('-')
+                    || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+        {
+            return Err(Error::InvalidConfig(
+                "expected a Tklink hostname under the configured base domain".into(),
+            ));
+        }
+        let mut cfg = config.clone();
+        cfg.broker_server_name = host;
+        cfg.device_service_id.clear();
+        DeviceEndpoint::start(cfg, domain, None, TransportPreference::Http3Only, None).map(Self)
+    }
+    pub fn local_addr(&self) -> SocketAddr {
+        self.0.local_addr()
+    }
+    pub fn monitor(&self) -> ConnectionMonitor {
+        self.0.monitor()
+    }
+    /// Send an origin-form request on this authority. Responses are buffered up to 128 KiB.
+    pub fn request(&self, request: http::Request<Vec<u8>>) -> Result<http::Response<Vec<u8>>> {
+        self.0.http_request(request)
+    }
+    pub fn close(&self) -> Result<()> {
+        self.0.close()
+    }
+}
+
 /// Shared single-socket native QUIC admissions device endpoint supporting control, caller,
 /// and origin roles simultaneously on one UDP port.
 pub struct DeviceEndpoint {
@@ -1236,6 +1478,15 @@ impl DeviceEndpoint {
         let mut config = config;
         config.device_service_id = normalize_service_id(&config.device_service_id)?;
         let relay_domain = config.validate()?;
+        Self::start(config, relay_domain, carrier, preference, session_ticket)
+    }
+    fn start(
+        config: DeviceConfig,
+        relay_domain: String,
+        carrier: Option<CarrierConfig>,
+        preference: TransportPreference,
+        session_ticket: Option<ControlSessionTicket>,
+    ) -> Result<Self> {
         let control_timeout = config.timeouts.control_request;
         let poll = Poll::new()?;
         let wake = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
@@ -1285,6 +1536,55 @@ impl DeviceEndpoint {
                 ))
             }
         }
+    }
+
+    /// Send a management request alongside the device bind on the same HTTP/3 connection.
+    /// Use a relative `/v1/...` URI. Responses are buffered up to 128 KiB.
+    pub fn api_request(&self, request: http::Request<Vec<u8>>) -> Result<http::Response<Vec<u8>>> {
+        if !request.uri().path().starts_with("/v1/") {
+            return Err(Error::InvalidConfig("expected /v1/ management path".into()));
+        }
+        self.http_request(request)
+    }
+    fn http_request(&self, request: http::Request<Vec<u8>>) -> Result<http::Response<Vec<u8>>> {
+        if request.uri().authority().is_some()
+            || request.uri().scheme().is_some()
+            || !request.uri().path().starts_with('/')
+            || request.method() == http::Method::CONNECT
+            || request.headers().keys().any(|name| {
+                matches!(
+                    name.as_str(),
+                    "host"
+                        | "content-length"
+                        | "connection"
+                        | "upgrade"
+                        | "transfer-encoding"
+                        | "proxy-connection"
+                        | "keep-alive"
+                )
+            })
+        {
+            return Err(Error::InvalidConfig(
+                "use an origin-form HTTP/3 request without authority or framing headers".into(),
+            ));
+        }
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.shared.enqueue_cmd(DeviceCmd::Request {
+            request: Box::new(request),
+            reply,
+            deadline: Instant::now() + self.control_timeout,
+        })?;
+        self.shared.wake.wake()?;
+        rx.recv_timeout(self.control_timeout).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => Error::Timeout("HTTP/3 request"),
+            mpsc::RecvTimeoutError::Disconnected => Error::Closed("HTTP/3 driver stopped".into()),
+        })?
+    }
+
+    /// Observe the bound control QUIC connection. Counters restart if the
+    /// control connection hands over from a carrier to native UDP.
+    pub fn monitor(&self) -> ConnectionMonitor {
+        ConnectionMonitor::new(&self.shared, None, &self.shared.monitor)
     }
 
     /// Returns the active broker control transport for the active device connection.
@@ -1349,6 +1649,7 @@ impl DeviceEndpoint {
         *lock_recover(&self.shared.observed_endpoint)
     }
 
+    /// Only the configured `device_service_id` can be served on this connection.
     /// Registers `service_id` on this origin (`PUT /services/<id>/relay`) and starts receiving
     /// that service's notices on the control stream.
     ///
@@ -1739,6 +2040,11 @@ impl ShadowUdpControl {
 }
 
 enum ControlRequestKind {
+    Request {
+        reply: HttpReply,
+        headers: http::HeaderMap,
+        deadline: Instant,
+    },
     BindDevice,
     ServeService {
         service_id: String,
@@ -1989,7 +2295,7 @@ struct DeviceDriver {
     config: DeviceConfig,
     relay_domain: String,
     poll: Poll,
-    socket: UdpSocket,
+    socket: UdpLane,
     local_addr: SocketAddr,
     shared: Arc<DeviceShared>,
 
@@ -2067,15 +2373,13 @@ impl DeviceDriver {
             32,
         )?;
 
-        let bind_ip = if config.broker_addr.ip().is_loopback() {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        } else {
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-        };
-        let mut socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))?;
+        let socket = UdpLane::open(
+            outer_client_spki,
+            config.broker_addr,
+            Some(shared.wake.clone()),
+            !config.device_service_id.is_empty(),
+        )?;
         let local_addr = socket.local_addr()?;
-        poll.registry()
-            .register(&mut socket, SOCK_TOKEN, Interest::READABLE)?;
 
         let fallback_cfg = carrier_config.unwrap_or_default();
         let carrier = if let Some(transport) = transport_preference.pinned_carrier() {
@@ -2133,12 +2437,7 @@ impl DeviceDriver {
             shared,
             carrier_config: fallback_cfg,
             fallback_choices: if transport_preference == TransportPreference::Auto {
-                [
-                    ControlTransport::WebTransportH3,
-                    ControlTransport::WebTransportH2,
-                    ControlTransport::WebSocket,
-                ]
-                .into()
+                crate::carrier::FALLBACKS.into()
             } else {
                 VecDeque::new()
             },
@@ -2191,6 +2490,9 @@ impl DeviceDriver {
 
     fn register_cid_route(&mut self, cid: Vec<u8>, target: RouteTarget) {
         let len = cid.len();
+        if matches!(target, RouteTarget::Outer | RouteTarget::ShadowOuter) {
+            self.socket.register(&cid);
+        }
         self.cid_routes.insert(cid, target);
         if !self.cid_lens.contains(&len) {
             self.cid_lens.push(len);
@@ -2198,7 +2500,12 @@ impl DeviceDriver {
     }
 
     fn unregister_cid_route(&mut self, cid: &[u8]) {
-        self.cid_routes.remove(cid);
+        if matches!(
+            self.cid_routes.remove(cid),
+            Some(RouteTarget::Outer | RouteTarget::ShadowOuter)
+        ) {
+            self.socket.unregister(cid);
+        }
     }
 
     fn lookup_cid_route(&self, datagram: &[u8]) -> Option<RouteTarget> {
@@ -2249,6 +2556,7 @@ impl DeviceDriver {
         self.shared.close_cmds(&reason);
         self.fail_pending_requests(&reason);
         self.graceful_shutdown(&reason);
+        self.shared.monitor.finish(&mut self.outer);
         self.shared.mark_closed(reason);
 
         if let Some(tx) = ready_tx.take() {
@@ -2258,6 +2566,36 @@ impl DeviceDriver {
             };
             let _ = tx.send(Err(err));
         }
+    }
+
+    // Only peer data is driven here. Never poll, send or accept control QUIC.
+    fn member_loop(&mut self) -> Result<()> {
+        let mut events = Events::with_capacity(8);
+        while !self.shared.close_requested.load(Ordering::Acquire) {
+            self.process_commands();
+            for _ in 0..256 {
+                let Some(carrier) = &self.carrier else {
+                    return Err(Error::Closed("missing carrier".into()));
+                };
+                let Some((CarrierLane::Data, mut bytes)) = carrier.next_received()? else {
+                    break;
+                };
+                if let Some(RouteTarget::Outbound(id)) = self.lookup_cid_route(&bytes) {
+                    self.receive_outbound_datagram(id, self.config.broker_addr, &mut bytes);
+                }
+            }
+            let now = Instant::now();
+            self.handle_timeouts(now)?;
+            self.pump_outbound_sessions(now);
+            self.drain_outbound(&mut [0; 1500])?;
+            self.sync_transport_stats();
+            self.next_keepalive = now + Duration::from_secs(1);
+            let wait = self
+                .next_deadline()
+                .saturating_duration_since(Instant::now());
+            self.poll.poll(&mut events, Some(wait))?;
+        }
+        Ok(())
     }
 
     fn event_loop(
@@ -2285,6 +2623,7 @@ impl DeviceDriver {
             self.advance_control_phase(Instant::now(), ready_tx)?;
 
             if self.phase == ControlPhase::Ready {
+                self.shared.monitor.collect_events(&mut self.outer);
                 self.capture_control_session_ticket();
                 if self.udp_handover.as_ref().is_none_or(|s| s.h3.is_none()) {
                     self.process_commands();
@@ -2632,6 +2971,7 @@ impl DeviceDriver {
                 );
                 self.control_stream_sid = Some(sid);
             }
+            self.socket.bind_route(device_id);
             self.local_device_id = Some(device_id);
             let old_scid = self.outer_scid.clone();
             let _ = self.outer.close(true, 0, b"udp_handover");
@@ -2811,6 +3151,24 @@ impl DeviceDriver {
             }
         }
 
+        self.control_requests.retain(|sid, req| {
+            if let ControlRequestKind::Request {
+                deadline, reply, ..
+            } = &req.kind
+            {
+                if now >= *deadline {
+                    let _ = self
+                        .outer
+                        .stream_shutdown(*sid, quiche::Shutdown::Read, 0x10c);
+                    let _ = self
+                        .outer
+                        .stream_shutdown(*sid, quiche::Shutdown::Write, 0x10c);
+                    let _ = reply.send(Err(Error::Timeout("HTTP/3 request")));
+                    return false;
+                }
+            }
+            true
+        });
         // Expire held Initial attempts silently.
         let hold_ttl = self.config.timeouts.pending_hold_ttl;
         self.held_attempts
@@ -2903,17 +3261,21 @@ impl DeviceDriver {
                 .as_ref()
                 .is_some_and(|h3| h3.peer_settings_raw().is_some())
         {
-            let path = format!("/relay/device/{}", self.config.device_service_id);
-            let sid = self.send_control_request(
-                b"PUT",
-                &path,
-                &[INVITE_REDEEMED_HEADER],
-                None,
-                ControlRequestKind::BindDevice,
-            )?;
-            self.control_stream_sid = Some(sid);
-            self.phase = ControlPhase::BindingDevice;
-            self.outer_deadline = now + self.config.timeouts.control_request;
+            if self.config.device_service_id.is_empty() {
+                self.phase = ControlPhase::Ready;
+            } else {
+                let path = format!("/relay/device/{}", self.config.device_service_id);
+                let sid = self.send_control_request(
+                    b"PUT",
+                    &path,
+                    &[INVITE_REDEEMED_HEADER],
+                    None,
+                    ControlRequestKind::BindDevice,
+                )?;
+                self.control_stream_sid = Some(sid);
+                self.phase = ControlPhase::BindingDevice;
+                self.outer_deadline = now + self.config.timeouts.control_request;
+            }
         }
         if self.phase == ControlPhase::Ready {
             if let Some(tx) = ready_tx.take() {
@@ -3386,7 +3748,9 @@ impl DeviceDriver {
         if let Some(ref b) = body {
             if !b.is_empty() {
                 len_str = b.len().to_string();
-                headers.push(h3::Header::new(b"content-type", b"application/json"));
+                if !matches!(kind, ControlRequestKind::Request { .. }) {
+                    headers.push(h3::Header::new(b"content-type", b"application/json"));
+                }
                 headers.push(h3::Header::new(b"content-length", len_str.as_bytes()));
             }
         }
@@ -3397,7 +3761,8 @@ impl DeviceDriver {
 
         let is_meaningful_app_control = matches!(
             kind,
-            ControlRequestKind::ServeService { .. }
+            ControlRequestKind::Request { .. }
+                | ControlRequestKind::ServeService { .. }
                 | ControlRequestKind::UnserveService { .. }
                 | ControlRequestKind::Admit { .. }
                 | ControlRequestKind::CancelAdmission { .. }
@@ -4242,7 +4607,58 @@ impl DeviceDriver {
         let cmds = lock_recover(&self.shared.cmds).take_all();
         for cmd in cmds {
             match cmd {
+                DeviceCmd::Snapshot { session, reply } => {
+                    let conn = match session {
+                        None => Some(&self.outer),
+                        Some(SessionHandleId::Outbound(id)) => self
+                            .outbound_sessions
+                            .get(&id)
+                            .and_then(|s| s.conn.as_ref()),
+                        Some(SessionHandleId::Origin(id)) => {
+                            self.origin_sessions.get(&id).map(|s| &s.conn)
+                        }
+                    };
+                    if let Some(conn) = conn {
+                        let _ = reply.send(ConnectionSnapshot::capture(conn, false));
+                    }
+                }
+                DeviceCmd::Request {
+                    request,
+                    reply,
+                    deadline,
+                } => {
+                    if Instant::now() >= deadline {
+                        let _ = reply.send(Err(Error::Timeout("HTTP/3 request")));
+                        continue;
+                    }
+                    let (parts, body) = request.into_parts();
+                    let headers: Vec<_> = parts
+                        .headers
+                        .iter()
+                        .map(|(k, v)| (k.as_str().as_bytes(), v.as_bytes()))
+                        .collect();
+                    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+                    if let Err(e) = self.send_control_request(
+                        parts.method.as_str().as_bytes(),
+                        path,
+                        &headers,
+                        Some(body),
+                        ControlRequestKind::Request {
+                            reply: reply.clone(),
+                            headers: http::HeaderMap::new(),
+                            deadline,
+                        },
+                    ) {
+                        let _ = reply.send(Err(e));
+                    }
+                }
                 DeviceCmd::ServeService { service_id, reply } => {
+                    if service_id != self.config.device_service_id {
+                        let _ = reply.send(Err(Error::InvalidConfig(
+                            "origin service must match the bound device_service_id".into(),
+                        )));
+                        continue;
+                    }
                     let path = format!("/services/{service_id}/relay");
                     let res = self.send_control_request(
                         b"PUT",
@@ -5247,7 +5663,7 @@ impl DeviceDriver {
                         need_scid_replenish.push(id);
                     }
                     // Drain quiche path events and advance any explicit caller path migration.
-                    while conn.path_event_next().is_some() {}
+                    sess.session_shared.monitor.collect_events(conn);
                     if let Some(pending) = sess.pending_migration.take() {
                         if conn.is_path_validated(self.local_addr, pending.target) == Ok(true) {
                             let res = conn
@@ -5640,6 +6056,9 @@ impl DeviceDriver {
             for tracked in sess.streams.values() {
                 tracked.inner.fail(reason.clone());
             }
+            if let Some(conn) = sess.conn.as_mut() {
+                sess.session_shared.monitor.finish(conn);
+            }
             sess.session_shared.mark_closed(reason.clone());
             if let Some(pending) = sess.pending_migration.take() {
                 let _ = pending.reply.send(Err(Error::Closed(reason)));
@@ -5881,6 +6300,7 @@ impl DeviceDriver {
         for h3_stream in sess.h3_streams.values() {
             h3_stream.mark_cancelled(reason.to_owned());
         }
+        sess.session_shared.monitor.finish(&mut sess.conn);
         self.shared
             .retire_origin_session(id, &sess.session_shared, reason.to_owned());
     }
@@ -5941,7 +6361,7 @@ impl DeviceDriver {
                     new_direct_scids.push((spare.cid, id));
                 }
                 // Drain quiche path events so server path validation/migration stays bounded.
-                while sess.conn.path_event_next().is_some() {}
+                sess.session_shared.monitor.collect_events(&mut sess.conn);
 
                 if sess.state == OriginConnState::Handshaking {
                     // Defense-in-depth atomic peer SPKI check before reporting established or exposing app access.
@@ -6282,6 +6702,7 @@ impl DeviceDriver {
         for h3_stream in sess.h3_streams.values() {
             h3_stream.mark_cancelled(reason.clone());
         }
+        sess.session_shared.monitor.finish(&mut sess.conn);
         self.shared
             .retire_origin_session(id, &sess.session_shared, reason);
     }
@@ -6341,6 +6762,14 @@ impl DeviceDriver {
                 Ok((sid, h3::Event::Headers { list, more_frames })) => {
                     if let Some(req) = self.control_requests.get_mut(&sid) {
                         for hdr in &list {
+                            if let ControlRequestKind::Request { headers, .. } = &mut req.kind {
+                                if let (Ok(k), Ok(v)) = (
+                                    http::HeaderName::from_bytes(hdr.name()),
+                                    http::HeaderValue::from_bytes(hdr.value()),
+                                ) {
+                                    headers.append(k, v);
+                                }
+                            }
                             let name = String::from_utf8_lossy(hdr.name());
                             let value = String::from_utf8_lossy(hdr.value());
                             if name == ":status" {
@@ -6369,8 +6798,8 @@ impl DeviceDriver {
                                             buf.get(..n).unwrap_or_default(),
                                             &mut control_events,
                                         )?;
-                                    } else if req.body.len() < MAX_CONTROL_BODY {
-                                        let take = n.min(MAX_CONTROL_BODY - req.body.len());
+                                    } else if req.body.len() <= MAX_CONTROL_BODY {
+                                        let take = n.min(MAX_CONTROL_BODY + 1 - req.body.len());
                                         if let Some(chunk) = buf.get(..take) {
                                             req.body.extend_from_slice(chunk);
                                         }
@@ -6454,6 +6883,9 @@ impl DeviceDriver {
             if self.phase == ControlPhase::BindingDevice {
                 let device_id =
                     wire::validate_device_binding(data.as_bytes(), &self.config.device_service_id)?;
+                if self.carrier.is_none() {
+                    self.socket.bind_route(device_id);
+                }
                 self.local_device_id = Some(device_id);
                 self.phase = ControlPhase::Ready;
                 self.next_keepalive = Instant::now() + self.config.timeouts.keepalive_interval;
@@ -6521,6 +6953,9 @@ impl DeviceDriver {
     fn finish_reset_request(&mut self, req: ControlRequest, code: u64) {
         let err = Error::Http3(format!("broker reset control stream (code 0x{code:x})"));
         match req.kind {
+            ControlRequestKind::Request { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
             ControlRequestKind::BindDevice => {}
             ControlRequestKind::ServeService { reply, .. } => {
                 let _ = reply.send(Err(err));
@@ -6564,6 +6999,22 @@ impl DeviceDriver {
         };
 
         match req.kind {
+            ControlRequestKind::Request { reply, headers, .. } => {
+                let response = if req.body.len() > MAX_CONTROL_BODY {
+                    Err(Error::Protocol("HTTP/3 response exceeds 128 KiB".into()))
+                } else {
+                    http::Response::builder()
+                        .version(http::Version::HTTP_3)
+                        .status(status)
+                        .body(req.body)
+                        .map(|mut response| {
+                            *response.headers_mut() = headers;
+                            response
+                        })
+                        .map_err(|e| Error::Protocol(e.to_string()))
+                };
+                let _ = reply.send(response);
+            }
             ControlRequestKind::BindDevice => {
                 if status != 200 {
                     return Err(Error::BrokerRejected {
@@ -6794,6 +7245,11 @@ impl DeviceDriver {
             }
         }
 
+        self.drain_outbound(&mut scratch)?;
+        self.drain_origins(&mut scratch)?;
+        Ok(self.pending_udp.len() >= MAX_PENDING_UDP || outer_emitted >= 128)
+    }
+    fn drain_outbound(&mut self, scratch: &mut [u8]) -> Result<()> {
         for (&id, sess) in &mut self.outbound_sessions {
             if sess.local_verdict.get() == Some(&HandshakeVerdict::Ignore) {
                 continue;
@@ -6803,7 +7259,7 @@ impl DeviceDriver {
             };
             let mut emitted = 0usize;
             while self.pending_udp.len() < MAX_PENDING_UDP && emitted < 128 {
-                match conn.send(&mut scratch) {
+                match conn.send(scratch) {
                     Ok((n, info)) => {
                         let pkt = scratch.get(..n).ok_or_else(|| {
                             Error::Quic("device outbound send overran buffer".into())
@@ -6825,13 +7281,16 @@ impl DeviceDriver {
             }
         }
 
+        Ok(())
+    }
+    fn drain_origins(&mut self, scratch: &mut [u8]) -> Result<()> {
         for (&id, sess) in &mut self.origin_sessions {
             if sess.peer_key_rejected.load(Ordering::Acquire) {
                 continue;
             }
             let mut emitted = 0usize;
             while self.pending_udp.len() < MAX_PENDING_UDP && emitted < 128 {
-                match sess.conn.send(&mut scratch) {
+                match sess.conn.send(scratch) {
                     Ok((n, info)) => {
                         let pkt = scratch.get(..n).ok_or_else(|| {
                             Error::Quic("device origin send overran buffer".into())
@@ -6858,7 +7317,7 @@ impl DeviceDriver {
             }
         }
 
-        Ok(self.pending_udp.len() >= MAX_PENDING_UDP || outer_emitted >= 128)
+        Ok(())
     }
 
     fn flush_udp(&mut self) -> Result<()> {
@@ -6881,20 +7340,20 @@ impl DeviceDriver {
                 Err(e) => return Err(Error::Io(e)),
             }
         }
-        let interest = if self.pending_udp.is_empty() {
-            Interest::READABLE
-        } else {
-            Interest::READABLE | Interest::WRITABLE
-        };
-        self.poll
-            .registry()
-            .reregister(&mut self.socket, SOCK_TOKEN, interest)?;
         Ok(())
     }
 
     fn next_deadline(&self) -> Instant {
         let now = Instant::now();
         let mut deadline = self.next_keepalive;
+        for req in self.control_requests.values() {
+            if let ControlRequestKind::Request { deadline: d, .. } = &req.kind {
+                deadline = deadline.min(*d);
+            }
+        }
+        if !self.pending_udp.is_empty() {
+            deadline = deadline.min(now + Duration::from_millis(1));
+        }
         if let Some(fb) = self.udp_fallback_deadline {
             if self.carrier.is_none() && self.phase == ControlPhase::OuterHandshake {
                 deadline = deadline.min(fb);
@@ -6983,6 +7442,9 @@ impl DeviceDriver {
     fn fail_pending_requests(&mut self, reason: &str) {
         for (_, req) in self.control_requests.drain() {
             match req.kind {
+                ControlRequestKind::Request { reply, .. } => {
+                    let _ = reply.send(Err(Error::Closed(reason.to_owned())));
+                }
                 ControlRequestKind::BindDevice => {}
                 ControlRequestKind::ServeService { reply, .. } => {
                     let _ = reply.send(Err(Error::Closed(reason.to_owned())));
@@ -7006,10 +7468,7 @@ impl DeviceDriver {
         }
     }
 
-    fn graceful_shutdown(&mut self, reason: &str) {
-        self.abort_shadow_udp_handover(Instant::now());
-        lock_recover(&self.shared.incoming_sessions).clear();
-
+    fn close_outbound(&mut self, reason: &str) {
         // Close all outbound caller sessions.
         let outbound_ids: Vec<u64> = self.outbound_sessions.keys().copied().collect();
         for id in outbound_ids {
@@ -7035,6 +7494,9 @@ impl DeviceDriver {
                 for tracked in sess.streams.values() {
                     tracked.inner.fail(reason.to_owned());
                 }
+                if let Some(conn) = sess.conn.as_mut() {
+                    sess.session_shared.monitor.finish(conn);
+                }
                 sess.session_shared.mark_closed(reason.to_owned());
                 if let Some(pending) = sess.pending_migration.take() {
                     let _ = pending.reply.send(Err(Error::Closed(reason.to_owned())));
@@ -7044,7 +7506,12 @@ impl DeviceDriver {
                 }
             }
         }
+    }
+    fn graceful_shutdown(&mut self, reason: &str) {
+        self.abort_shadow_udp_handover(Instant::now());
+        lock_recover(&self.shared.incoming_sessions).clear();
 
+        self.close_outbound(reason);
         // Close all origin sessions and report closed/failed while outer control is still alive.
         let origin_ids: Vec<u64> = self.origin_sessions.keys().copied().collect();
         for id in origin_ids {
