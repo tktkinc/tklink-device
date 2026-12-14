@@ -8,6 +8,7 @@
 
 mod monitor;
 mod reconnect;
+mod state;
 use crate::udp::UdpLane;
 use crate::{
     carrier::{
@@ -40,6 +41,7 @@ pub use monitor::{
 use quiche::h3::{self, NameValue};
 pub use reconnect::{DeviceClient, PeerConnection};
 use reconnect::{DialPlan, PeerTicket};
+pub use state::{ConnectionState, ConnectionStateWatch, ConnectionStatus};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
@@ -940,6 +942,7 @@ impl DeviceShared {
 }
 
 struct AdmissionSessionShared {
+    observers: state::Observers,
     ticket: OnceLock<Mutex<Option<PeerTicket>>>,
     early_stream: Mutex<Option<(RelayStream, usize)>>,
     early_accepted: AtomicBool,
@@ -958,6 +961,7 @@ struct AdmissionSessionShared {
 impl AdmissionSessionShared {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            observers: state::Observers::default(),
             ticket: OnceLock::new(),
             early_stream: Mutex::new(None),
             early_accepted: AtomicBool::new(false),
@@ -986,6 +990,9 @@ impl AdmissionSessionShared {
         self.closed.store(true, Ordering::Release);
         self.confirmation_cv.notify_all();
         self.streams_cv.notify_all();
+        drop(_hq);
+        drop(_q);
+        self.finish_watchers();
     }
 }
 
@@ -1239,7 +1246,7 @@ impl AdmissionSession {
         if self.is_closed() {
             return None;
         }
-        self.monitor().snapshot().ok()?.active_rtt()
+        self.monitor().snapshot().ok()?.rtt()
     }
 
     /// Observe the end-to-end peer QUIC connection on either side.
@@ -7846,6 +7853,13 @@ impl DeviceDriver {
         }
         for sess in self.outbound_sessions.values() {
             if let Some(ref conn) = sess.conn {
+                sess.session_shared.publish_state(
+                    conn,
+                    sess.admission.relay_endpoint,
+                    &self.shared,
+                    now,
+                    &mut deadline,
+                );
                 if let Some(t) = conn.timeout_instant() {
                     deadline = deadline.min(t);
                 }
@@ -7892,6 +7906,13 @@ impl DeviceDriver {
             }
         }
         for sess in self.origin_sessions.values() {
+            sess.session_shared.publish_state(
+                &sess.conn,
+                self.config.broker_addr,
+                &self.shared,
+                now,
+                &mut deadline,
+            );
             if let Some(t) = sess.conn.timeout_instant() {
                 deadline = deadline.min(t);
             }

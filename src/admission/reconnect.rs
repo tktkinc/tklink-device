@@ -116,8 +116,17 @@ impl PeerConnection {
     /// Obtain a new admission and mutually authenticate a new peer connection.
     /// A failed attempt leaves the previous session in place for inspection.
     pub fn reconnect(&mut self) -> Result<&AdmissionSession> {
-        self.session = self.dial(&[])?;
+        self.replace_session(&[])?;
         Ok(&self.session)
+    }
+
+    fn replace_session(&mut self, prefix: &[u8]) -> Result<()> {
+        // Detach first so late updates or closure of the old QUIC connection
+        // cannot overwrite state from its replacement.
+        let observers = self.session.shared.observers.take_peer();
+        let result = self.dial(prefix).map(|session| self.session = session);
+        self.session.attach_watchers(observers);
+        result
     }
 
     /// Open another independent connection without closing this one. Offers
@@ -169,7 +178,7 @@ impl PeerConnection {
     pub fn open_stream_with_early_data(&mut self, prefix: &[u8]) -> Result<RelayStream> {
         self.check_prefix(prefix)?;
         if self.session.is_closed() {
-            self.session = self.dial(prefix)?;
+            self.replace_session(prefix)?;
         }
         self.finish_prefix(prefix)
     }

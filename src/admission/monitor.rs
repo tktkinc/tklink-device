@@ -78,7 +78,8 @@ impl ConnectionSnapshot {
     pub fn stats(&self) -> &Stats {
         &self.stats
     }
-    pub(super) fn active_rtt(&self) -> Option<Duration> {
+    /// Smoothed active-path RTT at capture time, if measured and still live.
+    pub fn rtt(&self) -> Option<Duration> {
         if self.retired || self.closed || self.draining || self.timed_out {
             return None;
         }
@@ -105,7 +106,7 @@ impl ConnectionSnapshot {
 #[derive(Default)]
 pub(super) struct MonitorState {
     events: Mutex<VecDeque<PathEvent>>,
-    terminal: OnceLock<Arc<ConnectionSnapshot>>,
+    pub(super) terminal: OnceLock<Arc<ConnectionSnapshot>>,
 }
 impl MonitorState {
     pub(super) fn collect_events(&self, conn: &mut quiche::Connection) {
@@ -196,7 +197,7 @@ mod tests {
         )
         .unwrap();
         let mut snapshot = ConnectionSnapshot::capture(&conn, false);
-        assert_eq!(snapshot.active_rtt(), None);
+        assert_eq!(snapshot.rtt(), None);
         let snapshot = Arc::make_mut(&mut snapshot);
         let path = snapshot.paths.iter_mut().find(|p| p.active).unwrap();
         path.min_rtt = Some(Duration::from_millis(5));
@@ -205,8 +206,8 @@ mod tests {
         inactive.active = false;
         inactive.rtt = Duration::from_millis(80);
         snapshot.paths.insert(0, inactive);
-        assert_eq!(snapshot.active_rtt(), Some(Duration::from_millis(17)));
+        assert_eq!(snapshot.rtt(), Some(Duration::from_millis(17)));
         snapshot.retired = true;
-        assert_eq!(snapshot.active_rtt(), None);
+        assert_eq!(snapshot.rtt(), None);
     }
 }

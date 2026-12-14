@@ -61,10 +61,11 @@ pub mod wire;
 
 pub use admission::{
     AdmissionAuthorizer, AdmissionRole, AdmissionSession, AdmissionSessionInfo, ConnectionError,
-    ConnectionMonitor, ConnectionSnapshot, ControlSessionTicket, DeviceClient, DeviceConfig,
-    DeviceEndpoint, DeviceTimeouts, DialOptions, DialStrategy, H3ServiceListener, HandshakePeer,
-    HandshakeVerifier, PathEvent, PathHealthSnapshot, PathStats, PeerConnection, Stats, connect,
-    connect_member, connect_member_with_transport, paired_members,
+    ConnectionMonitor, ConnectionSnapshot, ConnectionState, ConnectionStateWatch, ConnectionStatus,
+    ControlSessionTicket, DeviceClient, DeviceConfig, DeviceEndpoint, DeviceTimeouts, DialOptions,
+    DialStrategy, H3ServiceListener, HandshakePeer, HandshakeVerifier, PathEvent,
+    PathHealthSnapshot, PathStats, PeerConnection, Stats, connect, connect_member,
+    connect_member_with_transport, paired_members,
 };
 pub use carrier::{CarrierConfig, ControlTransport, TransportPreference, TransportStats};
 pub use error::{Error, Result};

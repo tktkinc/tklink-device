@@ -182,6 +182,43 @@ can still be relayed over that transport. `session.info().path` records the
 initial path. Query `current_path()` again after migration for the live
 `AdmissionPath::Direct` or `AdmissionPath::Relay` on either endpoint.
 
+## Binding peer state to a UI
+
+Subscribe once to a logical peer to follow it across reconnects. The watch
+is independent of the peer handle, so the app can still use the peer to dial
+on demand. Each call creates an independent reader.
+
+```rust
+let mut updates = peer.watch_state();
+while let Some(state) = updates.changed().await {
+    println!("{:?} via {:?}, broker {:?}, RTT {:?}",
+        state.status, state.path, state.transport, state.rtt);
+    // Send the newest state to the UI on its own thread.
+}
+```
+
+The first update comes from the driver without waiting for traffic or a
+statistics interval. `updates.latest()` reads without consuming the pending
+update and returns `None` until the first sample. Slow consumers get only
+the newest state. Use `connection_ref` to detect a new session even if the
+UI missed a brief `Reconnecting` state. The byte totals start over then.
+
+- `peer.watch_state()` stays open across disconnects, successful or failed
+  reconnects, and 0-RTT replacement sessions. A separate `connect_another()`
+  gets its own watches. A subscription never reconnects a peer.
+- `session.watch_state()` follows just one QUIC session. It publishes
+  `Disconnected` with final byte totals, clears RTT and loss, and ends.
+- Lifecycle, direct/relay and broker carrier changes bypass throttling.
+  Statistics update at most every 500 ms by default. Use
+  `watch_state_with_interval(Duration::from_secs(1))` to change that.
+  The driver schedules a final update for pending changes and uses no periodic
+  UI timer. Both watching and reading the latest state send no packets.
+- `packet_loss` estimates the fraction of outgoing QUIC packets declared lost
+  on the active path over roughly ten seconds. It needs at least ten packets
+  sent since observation began or the path changed. Loss detection can lag
+  transmission. Idle readings can be stale. `bytes_sent` and `bytes_received`
+  count QUIC traffic across the session's paths.
+
 ## Monitoring QUIC connections
 
 `session.rtt()` returns the smoothed end-to-end round-trip time as
@@ -197,6 +234,7 @@ keeps the final snapshot available without keeping a connection open.
 ```rust
 let monitor = session.monitor();
 let conn = monitor.snapshot()?;
+let rtt = conn.rtt(); // No extra driver query.
 println!("sent {} received {}", conn.stats().sent, conn.stats().recv);
 for path in conn.path_stats().filter(|p| p.active) {
     println!("peer {} RTT {:?} lost {}", path.peer_addr, path.rtt, path.lost);
