@@ -75,7 +75,7 @@ impl DeviceClient {
             return Err(Error::InvalidConfig("ALPN must be 1 to 255 bytes".into()));
         }
         let endpoint = self.endpoint()?;
-        let admission = endpoint.admit(&service)?;
+        let admission = endpoint.request_admission(&service)?.wait()?;
         let session = endpoint.dial_with_options(&admission, alpn, options.clone())?;
         Ok(PeerConnection {
             options,
@@ -157,7 +157,7 @@ impl PeerConnection {
 
     fn dial(&self, prefix: &[u8]) -> Result<AdmissionSession> {
         let endpoint = self.client.endpoint()?;
-        let admission = endpoint.admit(&self.service)?;
+        let admission = endpoint.request_admission(&self.service)?.wait()?;
         let plan = DialPlan {
             ticket: self
                 .session

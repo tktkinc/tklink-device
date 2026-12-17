@@ -53,6 +53,11 @@ pub enum Error {
     #[error("protocol error: {0}")]
     Protocol(String),
 
+    /// An in-band refusal on a relayed Initial. This is a retry hint only,
+    /// since the peer handshake has not authenticated the origin yet.
+    #[error("relay route unavailable")]
+    RouteUnavailable,
+
     /// Operation exceeded its configured deadline.
     #[error("timed out waiting for {0}")]
     Timeout(&'static str),

@@ -271,10 +271,10 @@ For recent authenticated traffic on each peer path use `session.path_health()?`.
     `<membership_id>.relay.<base>` SNI — no custom TLS extensions, no preannounced or hashed
     first datagrams, and no per-client `CONNECT` stream.
 * **Membership routes**
-  * `device.membership_routes(service_id)` calls `POST /services/<id>/routes`.
+  * `device.request_admission(service_id)?.wait()?` calls `POST /services/<id>/routes`.
     The returned `Admission` holds the stable membership SNI, origin key and route
     candidates. Its `admission_id` field is the discovery route key and
-    `expires_at` is `None`. The `admit` method is an alias.
+    `expires_at` is `None`. This replaces both `admit` and `membership_routes`.
   * Call `dial(&routes, alpn)` for concurrent direct or relayed sessions.
     Resolve again when device registrations change.
   * Defaults to **direct-first with fresh relayed fallback** (`DialStrategy::DirectFirstThenRelay`):
@@ -353,7 +353,10 @@ For recent authenticated traffic on each peer path use `session.path_health()?`.
     registered services. Notices arrive on the open bind response; nothing is polled. The enum
     is non-exhaustive: a type newer than the SDK arrives as `AdmissionNotice::Unknown` with its
     whole JSON object, and known types keep unrecognised fields in `extra`.
-* **Waiting for an origin**. The default `DeviceTimeouts.control_request` is 40 seconds, including up to 30 seconds of broker-side registration wait for route requests. The I/O loop keeps sending native QUIC keepalives (every 20 seconds by default) while the caller waits. These refresh the broker path only. Direct discovery uses the fresh addresses and secret returned with the route. Dial timeouts start separately.
+* **Waiting for an origin**. Keep the endpoint and the `AdmissionRequest` alive for as long as needed. The SDK requests NDJSON on the route stream. While the origin has no validated path, the broker sends a waiting update every five seconds. The SDK coalesces unread updates. Neither the broker nor `DeviceTimeouts.control_request` sets a route deadline. Revocation, transport failure or closing the device can end the wait.
+  * Call `request.next_update(timeout)?` for `Some(AdmissionUpdate::Waiting)` or `Some(AdmissionUpdate::Admitted(route))`. A local timeout returns `None` and leaves the request running. Call `request.cancel()` or drop the request to stop just that stream.
+  * `request.wait()?` consumes the handle and blocks until the outcome. The combined connect and dial helpers also block for a route. Use the request handle when you need cancellation. For ticket-based requests, use `request_attached_admission(service_id, ticket)`.
+  * If dialing a cached relay route fails with `Error::RouteUnavailable`, request a fresh route. An Initial refusal is an unauthenticated retry hint. Always check the peer key during the handshake.
 * **Device carrier selection**. `DeviceEndpoint::connect` starts with native UDP QUIC. On timeout the SDK tries WebTransport over H3, WebTransport over H2, then a TLS WebSocket to `/connect`. Each carries the encrypted devices-control QUIC packets and independently encrypted peer QUIC packets. A single carrier serves all admissions for the device. The SDK reserves queue capacity for control packets and schedules queued peer packets round-robin by connection. TCP-based carriers can delay control behind a peer frame already being written.
 * `connect_with_transport(config, carrier_config, preference, ticket)` can pin a carrier using `Http3Only`, `WebTransportH3Only`, `WebTransportH2Only`, or `WebSocketOnly`. `control_transport()`, `transport_stats()` and `udp_recovery_signal()` expose carrier selection, packet counters and activity-gated STUN results. An authenticated native handover waits for active carrier-bound sessions and registrations to finish.
 
@@ -403,7 +406,8 @@ let device = DeviceEndpoint::connect(DeviceConfig {
 device.serve_service("a8824611-c79e-4c37-b280-9c477a1bb550")?;
 
 // Or admit and dial another service (direct-first + fresh relayed fallback) on the SAME socket:
-let admission = device.admit("b83e55ba-7cd1-4903-862a-da7705494c60")?;
+let pending = device.request_admission("b83e55ba-7cd1-4903-862a-da7705494c60")?;
+let admission = pending.wait()?;
 let session = device.dial(&admission, b"my-app/1")?;
 let mut stream = session.open_stream()?;
 stream.write_all(b"ping")?;

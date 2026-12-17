@@ -160,7 +160,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "dial" => {
-            let admission = endpoint.admit(&service)?;
+            let admission = endpoint.request_admission(&service)?.wait()?;
             println!(
                 "admitted id={} hostname={} direct={:?} relay={} expires_at={:?}",
                 admission.admission_id,

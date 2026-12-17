@@ -12,7 +12,7 @@
 //! ## Native QUIC Admissions & OAuth HTTP/3 Gateway (`DeviceEndpoint`, recommended)
 //!
 //! [`DeviceEndpoint`] multiplexes an authenticated `devices.<base>` HTTP/3 control connection,
-//! outbound peer caller dials ([`DeviceEndpoint::admit`] + [`DeviceEndpoint::dial`] /
+//! outbound peer caller dials ([`DeviceEndpoint::request_admission`] + [`DeviceEndpoint::dial`] /
 //! [`DeviceEndpoint::dial_with_options`]), and inbound origin serving
 //! ([`DeviceEndpoint::serve_service`]) over a shared UDP socket. When native UDP fails during
 //! connection setup, the endpoint tries WebTransport over HTTP/3, WebTransport over HTTP/2,
@@ -60,12 +60,12 @@ pub mod tls;
 pub mod wire;
 
 pub use admission::{
-    AdmissionAuthorizer, AdmissionRole, AdmissionSession, AdmissionSessionInfo, ConnectionError,
-    ConnectionMonitor, ConnectionSnapshot, ConnectionState, ConnectionStateWatch, ConnectionStatus,
-    ControlSessionTicket, DeviceClient, DeviceConfig, DeviceEndpoint, DeviceTimeouts, DialOptions,
-    DialStrategy, H3ServiceListener, HandshakePeer, HandshakeVerifier, PathEvent,
-    PathHealthSnapshot, PathStats, PeerConnection, Stats, connect, connect_member,
-    connect_member_with_transport, paired_members,
+    AdmissionAuthorizer, AdmissionRequest, AdmissionRole, AdmissionSession, AdmissionSessionInfo,
+    AdmissionUpdate, ConnectionError, ConnectionMonitor, ConnectionSnapshot, ConnectionState,
+    ConnectionStateWatch, ConnectionStatus, ControlSessionTicket, DeviceClient, DeviceConfig,
+    DeviceEndpoint, DeviceTimeouts, DialOptions, DialStrategy, H3ServiceListener, HandshakePeer,
+    HandshakeVerifier, PathEvent, PathHealthSnapshot, PathStats, PeerConnection, Stats, connect,
+    connect_member, connect_member_with_transport, paired_members,
 };
 pub use carrier::{CarrierConfig, ControlTransport, TransportPreference, TransportStats};
 pub use error::{Error, Result};

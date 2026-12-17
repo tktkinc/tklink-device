@@ -7,6 +7,9 @@
 //! authenticated control. Paired devices also check independently saved keys.
 
 mod monitor;
+mod pending;
+use pending::AdmissionReply;
+pub use pending::{AdmissionRequest, AdmissionUpdate};
 mod reconnect;
 mod state;
 use crate::udp::UdpLane;
@@ -252,7 +255,7 @@ pub struct DeviceTimeouts {
     /// Deadline for outer HTTP/3 control handshake + `SETTINGS` receipt.
     pub outer_handshake: Duration,
     /// Deadline for synchronous control requests (`PUT/DELETE /services/:id/relay`,
-    /// `POST /services/:id/routes`, `DELETE /relay/admissions/:id`).
+    /// `DELETE /relay/admissions/:id`). Route requests have no deadline.
     pub control_request: Duration,
     /// Deadline for the direct UDP candidate during `DirectFirstThenRelay` (or `DirectOnly`).
     pub direct_dial: Duration,
@@ -273,7 +276,6 @@ impl Default for DeviceTimeouts {
     fn default() -> Self {
         Self {
             outer_handshake: Duration::from_secs(10),
-            // Route discovery can wait 30s for a serving origin before admission.
             control_request: Duration::from_secs(40),
             direct_dial: Duration::from_millis(1_500),
             relay_dial: Duration::from_secs(10),
@@ -514,7 +516,7 @@ enum DeviceCmd {
     Admit {
         service_id: String,
         body: Option<Vec<u8>>,
-        reply: mpsc::SyncSender<Result<Admission>>,
+        reply: AdmissionReply,
     },
     CancelAdmission {
         admission_id: String,
@@ -879,7 +881,7 @@ impl DeviceShared {
                     let _ = reply.send(Err(Error::Closed(reason.to_owned())));
                 }
                 DeviceCmd::Admit { reply, .. } => {
-                    let _ = reply.send(Err(Error::Closed(reason.to_owned())));
+                    reply.send(Err(Error::Closed(reason.to_owned())));
                 }
                 DeviceCmd::CancelAdmission { reply, .. } => {
                     let _ = reply.send(Err(Error::Closed(reason.to_owned())));
@@ -1832,41 +1834,39 @@ impl DeviceEndpoint {
         })?
     }
 
-    /// Resolve the live routes and stable membership SNI for this service.
-    pub fn membership_routes(&self, service_id: &str) -> Result<Admission> {
-        self.request_admission(service_id, None)
-    }
-
-    /// Alias for [`Self::membership_routes`].
-    pub fn admit(&self, service_id: &str) -> Result<Admission> {
-        self.membership_routes(service_id)
+    /// Begin a route request. Read waiting updates or drop the handle to cancel.
+    pub fn request_admission(&self, service_id: &str) -> Result<AdmissionRequest> {
+        self.start_admission(service_id, None)
     }
 
     /// Redeems a single-use certificate ticket on this bound connection.
     /// Use the same principal that obtained the ticket from the management API.
     pub fn attach_admission(&self, service_id: &str, ticket: &str) -> Result<Admission> {
+        self.request_attached_admission(service_id, ticket)?.wait()
+    }
+
+    /// Like request_admission, using a single-use attach ticket.
+    pub fn request_attached_admission(
+        &self,
+        service_id: &str,
+        ticket: &str,
+    ) -> Result<AdmissionRequest> {
         let body = serde_json::json!({"attach_ticket": ticket})
             .to_string()
             .into_bytes();
-        self.request_admission(service_id, Some(body))
+        self.start_admission(service_id, Some(body))
     }
 
-    fn request_admission(&self, service_id: &str, body: Option<Vec<u8>>) -> Result<Admission> {
+    fn start_admission(&self, service_id: &str, body: Option<Vec<u8>>) -> Result<AdmissionRequest> {
         let service_id = normalize_service_id(service_id)?;
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (request, reply) = AdmissionRequest::new(self.shared.wake.clone());
         self.shared.enqueue_cmd(DeviceCmd::Admit {
             service_id,
             body,
-            reply: tx,
+            reply,
         })?;
         self.shared.wake.wake()?;
-        rx.recv_timeout(self.control_timeout).map_err(|e| match e {
-            mpsc::RecvTimeoutError::Timeout => Error::Timeout("POST /services/<id>/routes"),
-            mpsc::RecvTimeoutError::Disconnected => Error::Closed(
-                self.close_reason()
-                    .unwrap_or_else(|| "device endpoint closed during admit".into()),
-            ),
-        })?
+        Ok(request)
     }
 
     /// Cancels an admission owned by this origin (`DELETE /relay/admissions/<id>`), dropping any
@@ -1939,13 +1939,13 @@ impl DeviceEndpoint {
         })?
     }
 
-    /// Convenience helper combining [`DeviceEndpoint::admit`] and [`DeviceEndpoint::dial`].
+    /// Convenience helper combining [`DeviceEndpoint::request_admission`] and [`DeviceEndpoint::dial`].
     pub fn admit_and_dial(
         &self,
         service_id: &str,
         alpn: &[u8],
     ) -> Result<(Admission, AdmissionSession)> {
-        let admission = self.admit(service_id)?;
+        let admission = self.request_admission(service_id)?.wait()?;
         let session = self.dial(&admission, alpn)?;
         Ok((admission, session))
     }
@@ -2195,7 +2195,8 @@ enum ControlRequestKind {
     },
     Admit {
         service_id: String,
-        reply: mpsc::SyncSender<Result<Admission>>,
+        reply: AdmissionReply,
+        ndjson: bool,
     },
     CancelAdmission {
         admission_id: String,
@@ -3304,6 +3305,17 @@ impl DeviceDriver {
         }
 
         self.control_requests.retain(|sid, req| {
+            if let ControlRequestKind::Admit { reply, .. } = &req.kind {
+                if reply.cancelled() {
+                    let _ = self
+                        .outer
+                        .stream_shutdown(*sid, quiche::Shutdown::Read, 0x10c);
+                    let _ = self
+                        .outer
+                        .stream_shutdown(*sid, quiche::Shutdown::Write, 0x10c);
+                    return false;
+                }
+            }
             if let ControlRequestKind::Request {
                 deadline, reply, ..
             } = &req.kind
@@ -5006,19 +5018,23 @@ impl DeviceDriver {
                     body,
                     reply,
                 } => {
+                    if reply.cancelled() {
+                        continue;
+                    }
                     let path = format!("/services/{service_id}/routes");
                     let res = self.send_control_request(
                         b"POST",
                         &path,
-                        &[],
+                        &[(b"accept", b"application/x-ndjson")],
                         body,
                         ControlRequestKind::Admit {
                             service_id,
+                            ndjson: false,
                             reply: reply.clone(),
                         },
                     );
                     if let Err(e) = res {
-                        let _ = reply.send(Err(e));
+                        reply.send(Err(e));
                     }
                 }
                 DeviceCmd::CancelAdmission {
@@ -5978,7 +5994,16 @@ impl DeviceDriver {
                             }));
                         }
                     } else if conn.is_closed() || conn.is_draining() {
-                        let err = classify_handshake_close("admission caller handshake", conn);
+                        let err = if sess.path == AdmissionPath::Relay
+                            && conn.peer_error().is_some_and(|e| {
+                                !e.is_app
+                                    && e.error_code == 0x02
+                                    && e.reason == b"route_unavailable"
+                            }) {
+                            Error::RouteUnavailable
+                        } else {
+                            classify_handshake_close("admission caller handshake", conn)
+                        };
                         // A refusal by this endpoint's verifier is final: the relay path
                         // reaches the same peer.
                         if sess.local_verdict.get().is_none()
@@ -7238,6 +7263,12 @@ impl DeviceDriver {
                             let value = String::from_utf8_lossy(hdr.value());
                             if name == ":status" {
                                 req.status = value.parse::<u16>().ok();
+                            } else if name.eq_ignore_ascii_case("content-type") {
+                                if let ControlRequestKind::Admit { ndjson, .. } = &mut req.kind {
+                                    *ndjson = value.split(';').next().is_some_and(|v| {
+                                        v.trim().eq_ignore_ascii_case("application/x-ndjson")
+                                    });
+                                }
                             } else if name.eq_ignore_ascii_case("x-tklink-error") {
                                 req.error_code = Some(value.into_owned());
                             }
@@ -7262,6 +7293,25 @@ impl DeviceDriver {
                                             buf.get(..n).unwrap_or_default(),
                                             &mut control_events,
                                         )?;
+                                    } else if let ControlRequestKind::Admit {
+                                        reply,
+                                        ndjson: true,
+                                        ..
+                                    } = &req.kind
+                                        && req.status == Some(200)
+                                    {
+                                        if let Err(err) = reply
+                                            .buffer(&mut req.body, buf.get(..n).unwrap_or_default())
+                                        {
+                                            reply.send(Err(err));
+                                            self.control_requests.remove(&sid);
+                                            let _ = self.outer.stream_shutdown(
+                                                sid,
+                                                quiche::Shutdown::Read,
+                                                0x10c,
+                                            );
+                                            break;
+                                        }
                                     } else if req.body.len() <= MAX_CONTROL_BODY {
                                         let take = n.min(MAX_CONTROL_BODY + 1 - req.body.len());
                                         if let Some(chunk) = buf.get(..take) {
@@ -7433,7 +7483,7 @@ impl DeviceDriver {
             }
             ControlRequestKind::ShutdownUnserve { .. } => {}
             ControlRequestKind::Admit { reply, .. } => {
-                let _ = reply.send(Err(err));
+                reply.send(Err(err));
             }
             ControlRequestKind::CancelAdmission { reply, .. } => {
                 let _ = reply.send(Err(err));
@@ -7559,22 +7609,29 @@ impl DeviceDriver {
                     }
                 }
             }
-            ControlRequestKind::Admit { service_id, reply } => {
+            ControlRequestKind::Admit {
+                service_id,
+                reply,
+                ndjson,
+            } => {
                 if status == 201 || status == 200 {
-                    let res = wire::parse_admission_response(
-                        &req.body,
-                        &service_id,
-                        self.config.broker_addr,
-                    );
+                    let body = if ndjson {
+                        pending::final_record(&req.body)
+                    } else {
+                        Ok(req.body)
+                    };
+                    let res = body.and_then(|body| {
+                        wire::parse_admission_response(&body, &service_id, self.config.broker_addr)
+                    });
                     if let Ok(ref adm) = res {
                         self.register_caller_discovery(adm);
                     }
                     if res.is_ok() {
                         self.trigger_broker_stun_probe(Instant::now());
                     }
-                    let _ = reply.send(res);
+                    reply.send(res);
                 } else {
-                    let _ = reply.send(Err(Error::BrokerRejected {
+                    reply.send(Err(Error::BrokerRejected {
                         status,
                         code: req.error_code,
                         message: msg,
@@ -7944,7 +8001,7 @@ impl DeviceDriver {
                     let _ = reply.send(Err(Error::Closed(reason.to_owned())));
                 }
                 ControlRequestKind::Admit { reply, .. } => {
-                    let _ = reply.send(Err(Error::Closed(reason.to_owned())));
+                    reply.send(Err(Error::Closed(reason.to_owned())));
                 }
                 ControlRequestKind::CancelAdmission { reply, .. } => {
                     let _ = reply.send(Err(Error::Closed(reason.to_owned())));
@@ -8287,7 +8344,7 @@ mod tests {
         let wake = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN).unwrap());
         let shared = DeviceShared::new(wake);
 
-        let (tx1, rx1) = mpsc::sync_channel(1);
+        let (rx1, tx1) = AdmissionRequest::new(shared.wake.clone());
         shared
             .enqueue_cmd(DeviceCmd::Admit {
                 service_id: "a8824611-c79e-4c37-b280-9c477a1bb550".into(),
@@ -8299,7 +8356,7 @@ mod tests {
         shared.close_cmds("device down");
         shared.mark_closed("device down".into());
 
-        assert!(matches!(rx1.recv().unwrap(), Err(Error::Closed(_))));
+        assert!(matches!(rx1.wait(), Err(Error::Closed(_))));
 
         let (tx2, _rx2) = mpsc::sync_channel(1);
         assert!(matches!(
