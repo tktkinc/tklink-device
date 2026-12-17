@@ -273,7 +273,8 @@ impl Default for DeviceTimeouts {
     fn default() -> Self {
         Self {
             outer_handshake: Duration::from_secs(10),
-            control_request: Duration::from_secs(10),
+            // Route discovery can wait 30s for a serving origin before admission.
+            control_request: Duration::from_secs(40),
             direct_dial: Duration::from_millis(1_500),
             relay_dial: Duration::from_secs(10),
             keepalive_interval: Duration::from_secs(20),
