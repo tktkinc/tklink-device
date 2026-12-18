@@ -37,6 +37,17 @@ pub enum Error {
         message: Option<String>,
     },
 
+    /// No one live origin supports the entire request.
+    #[error(
+        "no origin supports all required capabilities (available combinations: {combinations:?})"
+    )]
+    CapabilitiesUnavailable {
+        /// Requested strings offered by at least one origin, in request order.
+        supported: Vec<String>,
+        /// Distinct complete sets offered by individual origins.
+        combinations: Vec<Vec<String>>,
+    },
+
     /// An inner (device-to-device) handshake was refused. `by_peer` says which side refused.
     /// `alert` is the TLS alert that was sent, or `None` when this endpoint's handshake
     /// verifier returned [`HandshakeVerdict::Ignore`](crate::HandshakeVerdict::Ignore) and

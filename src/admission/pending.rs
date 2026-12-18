@@ -119,6 +119,52 @@ impl AdmissionReply {
     }
 }
 
+pub(super) fn rejection(
+    status: u16,
+    code: Option<String>,
+    message: Option<String>,
+    body: &[u8],
+) -> Error {
+    if status == 409 && code.as_deref() == Some("capabilities_unavailable") {
+        #[derive(serde::Deserialize)]
+        struct Alternatives {
+            supported: Vec<String>,
+            combinations: Vec<Vec<String>>,
+        }
+        return match serde_json::from_slice::<Alternatives>(body) {
+            Ok(Alternatives {
+                supported,
+                combinations,
+            }) => Error::CapabilitiesUnavailable {
+                supported,
+                combinations,
+            },
+            Err(e) => Error::Protocol(format!("invalid capability alternatives: {e}")),
+        };
+    }
+    Error::BrokerRejected {
+        status,
+        code,
+        message,
+    }
+}
+
+// Older brokers ignore unknown JSON fields. Require acknowledgement before
+// using a constrained registration or route.
+pub(super) fn check_capabilities(body: &[u8], field: &str, expected: &[String]) -> Result<()> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let response: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| Error::Protocol(e.to_string()))?;
+    if response.get(field) != Some(&serde_json::json!(expected)) {
+        return Err(Error::Protocol(format!(
+            "broker did not acknowledge {field}"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn final_record(body: &[u8]) -> Result<Vec<u8>> {
     #[derive(serde::Deserialize)]
     #[serde(tag = "status", rename_all = "lowercase")]
@@ -133,11 +179,7 @@ pub(super) fn final_record(body: &[u8]) -> Result<Vec<u8>> {
         Record::Admitted { admission } => {
             serde_json::to_vec(&admission).map_err(|e| Error::Protocol(e.to_string()))
         }
-        Record::Error { http_status, code } => Err(Error::BrokerRejected {
-            status: http_status,
-            code: Some(code),
-            message: None,
-        }),
+        Record::Error { http_status, code } => Err(rejection(http_status, Some(code), None, body)),
     }
 }
 
@@ -145,6 +187,17 @@ pub(super) fn final_record(body: &[u8]) -> Result<Vec<u8>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constrained_requests_require_broker_acknowledgement() {
+        for field in ["required_capabilities", "capabilities"] {
+            assert!(check_capabilities(b"{}", field, &[]).is_ok());
+            assert!(check_capabilities(b"{}", field, &["a".into()]).is_err());
+            let body = serde_json::json!({(field): ["b"]}).to_string();
+            assert!(check_capabilities(body.as_bytes(), field, &["a".into()]).is_err());
+            assert!(check_capabilities(body.as_bytes(), field, &["b".into()]).is_ok());
+        }
+    }
 
     fn channel() -> (AdmissionRequest, AdmissionReply) {
         let poll = mio::Poll::new().unwrap();

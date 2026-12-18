@@ -282,6 +282,20 @@ For recent authenticated traffic on each peer path use `session.path_health()?`.
     the available relay routes if direct fails or times out.
   * Authenticates the origin via normal TLS 1.3 certificate proof pinned to `origin_spki`
     learned from authenticated control (never trusting SNI or a shared wildcard secret).
+* **Selecting an origin by capability**
+  * Call `device.serve_service_with_capabilities(service_id, &["audio", "video"])?`
+    to advertise opaque, case-sensitive strings for one connection. Registering
+    again replaces the list. Repeat on reconnect. An empty list or
+    `serve_service(service_id)` means unrestricted support.
+  * Call `device.request_admission_with_capabilities(service_id, &["audio"])?.wait()?`
+    or keep the request handle for progress and cancellation. The ticket variant is
+    `request_attached_admission_with_capabilities(service_id, ticket, required)`.
+    Empty requirements accept any origin. Cache the result by service and requirements.
+  * Each returned origin supports all requested strings. If none match, handle
+    `Error::CapabilitiesUnavailable { supported, combinations }`. The first field
+    contains requested strings present somewhere. Each combination lists all strings
+    available together on one origin. Retry with a subset only if the app allows it.
+    Offline requests still wait. Nonempty lists require a broker that acknowledges them.
 * **Origin serving (`serve_service` / `accept_session` / `cancel_admission`)**:
   * Registers the bound service with `PUT /services/<id>/relay` and reads its notices
     from the control stream, the open response to the device bind (fail-closed on `notices_overflow`).

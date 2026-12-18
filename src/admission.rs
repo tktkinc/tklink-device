@@ -140,6 +140,16 @@ fn bootstrap_scid(caller: Option<u32>, origin: u32) -> Result<Vec<u8>> {
     Ok(cid)
 }
 
+fn unique_capabilities(values: &[&str]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    values
+        .iter()
+        .copied()
+        .filter(|v| seen.insert(*v))
+        .map(str::to_owned)
+        .collect()
+}
+
 const MAX_PENDING_UDP: usize = 512;
 const MAX_CONTROL_BODY: usize = 128 * 1024;
 const MAX_STREAMS_PER_SESSION: usize = 128;
@@ -507,6 +517,7 @@ enum DeviceCmd {
     },
     ServeService {
         service_id: String,
+        capabilities: Vec<String>,
         reply: mpsc::SyncSender<Result<AdmissionRegistration>>,
     },
     UnserveService {
@@ -515,6 +526,7 @@ enum DeviceCmd {
     },
     Admit {
         service_id: String,
+        required: Vec<String>,
         body: Option<Vec<u8>>,
         reply: AdmissionReply,
     },
@@ -1785,10 +1797,21 @@ impl DeviceEndpoint {
     /// Registered services accept both peer E2E native QUIC admissions and OAuth HTTP/3 gateway
     /// sessions (authorized per membership by the broker) with no separate origin opt-in.
     pub fn serve_service(&self, service_id: &str) -> Result<AdmissionRegistration> {
+        self.serve_service_with_capabilities(service_id, &[])
+    }
+
+    /// Advertise opaque capabilities for this connection. Empty means unrestricted.
+    /// Repeating this call replaces the current list.
+    pub fn serve_service_with_capabilities(
+        &self,
+        service_id: &str,
+        capabilities: &[&str],
+    ) -> Result<AdmissionRegistration> {
         let service_id = normalize_service_id(service_id)?;
         let (tx, rx) = mpsc::sync_channel(1);
         self.shared.enqueue_cmd(DeviceCmd::ServeService {
             service_id,
+            capabilities: unique_capabilities(capabilities),
             reply: tx,
         })?;
         self.shared.wake.wake()?;
@@ -1836,7 +1859,17 @@ impl DeviceEndpoint {
 
     /// Begin a route request. Read waiting updates or drop the handle to cancel.
     pub fn request_admission(&self, service_id: &str) -> Result<AdmissionRequest> {
-        self.start_admission(service_id, None)
+        self.request_admission_with_capabilities(service_id, &[])
+    }
+
+    /// Require every listed capability on the same origin. The request remains
+    /// cancellable while offline. See [`Error::CapabilitiesUnavailable`].
+    pub fn request_admission_with_capabilities(
+        &self,
+        service_id: &str,
+        required: &[&str],
+    ) -> Result<AdmissionRequest> {
+        self.start_admission(service_id, None, required)
     }
 
     /// Redeems a single-use certificate ticket on this bound connection.
@@ -1851,17 +1884,40 @@ impl DeviceEndpoint {
         service_id: &str,
         ticket: &str,
     ) -> Result<AdmissionRequest> {
-        let body = serde_json::json!({"attach_ticket": ticket})
-            .to_string()
-            .into_bytes();
-        self.start_admission(service_id, Some(body))
+        self.request_attached_admission_with_capabilities(service_id, ticket, &[])
     }
 
-    fn start_admission(&self, service_id: &str, body: Option<Vec<u8>>) -> Result<AdmissionRequest> {
+    /// Request a capability-constrained route using a single-use ticket.
+    pub fn request_attached_admission_with_capabilities(
+        &self,
+        service_id: &str,
+        ticket: &str,
+        required: &[&str],
+    ) -> Result<AdmissionRequest> {
+        self.start_admission(service_id, Some(ticket), required)
+    }
+
+    fn start_admission(
+        &self,
+        service_id: &str,
+        ticket: Option<&str>,
+        required: &[&str],
+    ) -> Result<AdmissionRequest> {
         let service_id = normalize_service_id(service_id)?;
+        let required = unique_capabilities(required);
+        let body = match (ticket, required.is_empty()) {
+            (None, true) => None,
+            (None, false) => Some(serde_json::json!({"required_capabilities": required})),
+            (Some(ticket), true) => Some(serde_json::json!({"attach_ticket": ticket})),
+            (Some(ticket), false) => Some(serde_json::json!({
+                "attach_ticket": ticket, "required_capabilities": required
+            })),
+        }
+        .map(|params| params.to_string().into_bytes());
         let (request, reply) = AdmissionRequest::new(self.shared.wake.clone());
         self.shared.enqueue_cmd(DeviceCmd::Admit {
             service_id,
+            required,
             body,
             reply,
         })?;
@@ -2187,6 +2243,7 @@ enum ControlRequestKind {
     BindDevice,
     ServeService {
         service_id: String,
+        capabilities: Vec<String>,
         reply: mpsc::SyncSender<Result<AdmissionRegistration>>,
     },
     UnserveService {
@@ -2195,6 +2252,7 @@ enum ControlRequestKind {
     },
     Admit {
         service_id: String,
+        required: Vec<String>,
         reply: AdmissionReply,
         ndjson: bool,
     },
@@ -4975,7 +5033,11 @@ impl DeviceDriver {
                         let _ = reply.send(Err(e));
                     }
                 }
-                DeviceCmd::ServeService { service_id, reply } => {
+                DeviceCmd::ServeService {
+                    service_id,
+                    capabilities,
+                    reply,
+                } => {
                     if service_id != self.config.device_service_id {
                         let _ = reply.send(Err(Error::InvalidConfig(
                             "origin service must match the bound device_service_id".into(),
@@ -4987,9 +5049,14 @@ impl DeviceDriver {
                         b"PUT",
                         &path,
                         &[],
-                        None,
+                        (!capabilities.is_empty()).then(|| {
+                            serde_json::json!({"capabilities": capabilities})
+                                .to_string()
+                                .into_bytes()
+                        }),
                         ControlRequestKind::ServeService {
                             service_id,
+                            capabilities,
                             reply: reply.clone(),
                         },
                     );
@@ -5015,6 +5082,7 @@ impl DeviceDriver {
                 }
                 DeviceCmd::Admit {
                     service_id,
+                    required,
                     body,
                     reply,
                 } => {
@@ -5029,6 +5097,7 @@ impl DeviceDriver {
                         body,
                         ControlRequestKind::Admit {
                             service_id,
+                            required,
                             ndjson: false,
                             reply: reply.clone(),
                         },
@@ -7544,9 +7613,16 @@ impl DeviceDriver {
                 // A device without its control stream is not connected.
                 return Err(Error::Closed("broker ended the control stream".into()));
             }
-            ControlRequestKind::ServeService { service_id, reply } => {
+            ControlRequestKind::ServeService {
+                service_id,
+                capabilities,
+                reply,
+            } => {
                 if status == 200 {
-                    match wire::parse_admission_registration_response(&req.body, &service_id) {
+                    match pending::check_capabilities(&req.body, "capabilities", &capabilities)
+                        .and_then(|()| {
+                            wire::parse_admission_registration_response(&req.body, &service_id)
+                        }) {
                         Ok(reg) => {
                             self.registered_services.insert(reg.service_id.clone());
                             self.shared.mark_service_registered(&reg.service_id);
@@ -7611,6 +7687,7 @@ impl DeviceDriver {
             }
             ControlRequestKind::Admit {
                 service_id,
+                required,
                 reply,
                 ndjson,
             } => {
@@ -7621,6 +7698,7 @@ impl DeviceDriver {
                         Ok(req.body)
                     };
                     let res = body.and_then(|body| {
+                        pending::check_capabilities(&body, "required_capabilities", &required)?;
                         wire::parse_admission_response(&body, &service_id, self.config.broker_addr)
                     });
                     if let Ok(ref adm) = res {
@@ -7631,11 +7709,12 @@ impl DeviceDriver {
                     }
                     reply.send(res);
                 } else {
-                    reply.send(Err(Error::BrokerRejected {
+                    reply.send(Err(pending::rejection(
                         status,
-                        code: req.error_code,
-                        message: msg,
-                    }));
+                        req.error_code,
+                        msg,
+                        &req.body,
+                    )));
                 }
             }
             ControlRequestKind::CancelAdmission {
@@ -8347,6 +8426,7 @@ mod tests {
         let (rx1, tx1) = AdmissionRequest::new(shared.wake.clone());
         shared
             .enqueue_cmd(DeviceCmd::Admit {
+                required: vec![],
                 service_id: "a8824611-c79e-4c37-b280-9c477a1bb550".into(),
                 body: None,
                 reply: tx1,
