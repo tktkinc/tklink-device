@@ -1,7 +1,7 @@
 //! On-demand recovery for outbound peers sharing one device binding.
 use super::{
     AdmissionSession, DeviceConfig, DeviceEndpoint, DialOptions, Error, RelayStream, Result,
-    lock_recover, normalize_service_id, random_bytes,
+    lock_recover, normalize_service_id, random_bytes, unique_capabilities,
 };
 use std::{
     io::Write,
@@ -70,14 +70,45 @@ impl DeviceClient {
         alpn: &[u8],
         options: DialOptions,
     ) -> Result<PeerConnection> {
+        self.connect_with_options_and_capabilities(service_id, alpn, options, &[])
+    }
+
+    /// Require all listed capabilities on every admission for this peer,
+    /// including reconnects and additional sessions.
+    pub fn connect_with_capabilities(
+        &self,
+        service_id: &str,
+        alpn: &[u8],
+        required: &[&str],
+    ) -> Result<PeerConnection> {
+        self.connect_with_options_and_capabilities(
+            service_id,
+            alpn,
+            DialOptions::default(),
+            required,
+        )
+    }
+
+    /// Keep both the dial options and the required capabilities across reconnects.
+    pub fn connect_with_options_and_capabilities(
+        &self,
+        service_id: &str,
+        alpn: &[u8],
+        options: DialOptions,
+        required: &[&str],
+    ) -> Result<PeerConnection> {
         let service = normalize_service_id(service_id)?;
         if alpn.is_empty() || alpn.len() > 255 {
             return Err(Error::InvalidConfig("ALPN must be 1 to 255 bytes".into()));
         }
         let endpoint = self.endpoint()?;
-        let admission = endpoint.request_admission(&service)?.wait()?;
+        let required = unique_capabilities(required);
+        let admission = endpoint
+            .start_admission(&service, None, required.clone())?
+            .wait()?;
         let session = endpoint.dial_with_options(&admission, alpn, options.clone())?;
         Ok(PeerConnection {
+            required,
             options,
             client: self.clone(),
             service,
@@ -90,6 +121,7 @@ impl DeviceClient {
 /// A caller's service and ALPN across successive authenticated peer sessions.
 /// Applications own stream reconstruction. No application bytes are replayed.
 pub struct PeerConnection {
+    required: Vec<String>,
     options: DialOptions,
     client: DeviceClient,
     service: String,
@@ -147,6 +179,7 @@ impl PeerConnection {
 
     fn another(&self, prefix: &[u8]) -> Result<Self> {
         Ok(Self {
+            required: self.required.clone(),
             options: self.options.clone(),
             client: self.client.clone(),
             service: self.service.clone(),
@@ -157,7 +190,9 @@ impl PeerConnection {
 
     fn dial(&self, prefix: &[u8]) -> Result<AdmissionSession> {
         let endpoint = self.client.endpoint()?;
-        let admission = endpoint.request_admission(&self.service)?.wait()?;
+        let admission = endpoint
+            .start_admission(&self.service, None, self.required.clone())?
+            .wait()?;
         let plan = DialPlan {
             ticket: self
                 .session

@@ -65,7 +65,7 @@ pub use admission::{
     ConnectionStateWatch, ConnectionStatus, ControlSessionTicket, DeviceClient, DeviceConfig,
     DeviceEndpoint, DeviceTimeouts, DialOptions, DialStrategy, H3ServiceListener, HandshakePeer,
     HandshakeVerifier, PathEvent, PathHealthSnapshot, PathStats, PeerConnection, Stats, connect,
-    connect_member, connect_member_with_transport, paired_members,
+    connect_member, connect_member_with_transport, connect_with_capabilities, paired_members,
 };
 pub use carrier::{CarrierConfig, ControlTransport, TransportPreference, TransportStats};
 pub use error::{Error, Result};

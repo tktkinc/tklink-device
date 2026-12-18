@@ -1018,12 +1018,24 @@ impl AdmissionSessionShared {
 /// session also shuts down its endpoint. To share a running endpoint across
 /// sessions, use [`DeviceEndpoint::admit_and_dial`].
 pub fn connect(config: DeviceConfig, service_id: &str, alpn: &[u8]) -> Result<AdmissionSession> {
+    connect_with_capabilities(config, service_id, alpn, &[])
+}
+
+/// Like [`connect`], requiring one origin to support every requested capability.
+/// For cancellable admission use [`DeviceEndpoint::request_admission_with_capabilities`].
+pub fn connect_with_capabilities(
+    config: DeviceConfig,
+    service_id: &str,
+    alpn: &[u8],
+    required: &[&str],
+) -> Result<AdmissionSession> {
     let service_id = normalize_service_id(service_id)?;
     if alpn.is_empty() || alpn.len() > 255 {
         return Err(Error::InvalidConfig("ALPN must be 1 to 255 bytes".into()));
     }
     let endpoint = DeviceEndpoint::connect(config)?;
-    let (_, mut session) = endpoint.admit_and_dial(&service_id, alpn)?;
+    let (_, mut session) =
+        endpoint.admit_and_dial_with_capabilities(&service_id, alpn, required)?;
     session.owned_endpoint = Some(Box::new(endpoint));
     Ok(session)
 }
@@ -1869,7 +1881,7 @@ impl DeviceEndpoint {
         service_id: &str,
         required: &[&str],
     ) -> Result<AdmissionRequest> {
-        self.start_admission(service_id, None, required)
+        self.start_admission(service_id, None, unique_capabilities(required))
     }
 
     /// Redeems a single-use certificate ticket on this bound connection.
@@ -1894,17 +1906,16 @@ impl DeviceEndpoint {
         ticket: &str,
         required: &[&str],
     ) -> Result<AdmissionRequest> {
-        self.start_admission(service_id, Some(ticket), required)
+        self.start_admission(service_id, Some(ticket), unique_capabilities(required))
     }
 
     fn start_admission(
         &self,
         service_id: &str,
         ticket: Option<&str>,
-        required: &[&str],
+        required: Vec<String>,
     ) -> Result<AdmissionRequest> {
         let service_id = normalize_service_id(service_id)?;
-        let required = unique_capabilities(required);
         let body = match (ticket, required.is_empty()) {
             (None, true) => None,
             (None, false) => Some(serde_json::json!({"required_capabilities": required})),
@@ -2001,7 +2012,19 @@ impl DeviceEndpoint {
         service_id: &str,
         alpn: &[u8],
     ) -> Result<(Admission, AdmissionSession)> {
-        let admission = self.request_admission(service_id)?.wait()?;
+        self.admit_and_dial_with_capabilities(service_id, alpn, &[])
+    }
+
+    /// Wait for an origin matching all requirements and dial its admitted routes.
+    pub fn admit_and_dial_with_capabilities(
+        &self,
+        service_id: &str,
+        alpn: &[u8],
+        required: &[&str],
+    ) -> Result<(Admission, AdmissionSession)> {
+        let admission = self
+            .request_admission_with_capabilities(service_id, required)?
+            .wait()?;
         let session = self.dial(&admission, alpn)?;
         Ok((admission, session))
     }

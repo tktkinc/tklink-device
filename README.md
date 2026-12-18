@@ -291,6 +291,13 @@ For recent authenticated traffic on each peer path use `session.path_health()?`.
     or keep the request handle for progress and cancellation. The ticket variant is
     `request_attached_admission_with_capabilities(service_id, ticket, required)`.
     Empty requirements accept any origin. Cache the result by service and requirements.
+  * For a dedicated session use `tklink_device::connect_with_capabilities(config, service_id, alpn, &["audio"])`.
+    On a bound endpoint use `device.admit_and_dial_with_capabilities(service_id, alpn, &["audio"])`.
+    For a reconnectable peer use `client.connect_with_capabilities(service_id, alpn, &["audio"])`
+    or `client.connect_with_options_and_capabilities(service_id, alpn, options, &["audio"])`.
+    Reconnects and additional sessions keep the peer's requirements, including
+    early-data attempts. Other peers on the shared client can request different capabilities.
+    These helpers block during admission. Use the request handle above for cancellation.
   * Each returned origin supports all requested strings. If none match, handle
     `Error::CapabilitiesUnavailable { supported, combinations }`. The first field
     contains requested strings present somewhere. Each combination lists all strings
