@@ -159,9 +159,7 @@ impl AdmissionReply {
             .0
             .tx
             .as_ref()
-            .expect("live admission sender")
-            .try_send(update)
-            .is_ok()
+            .is_some_and(|tx| tx.try_send(update).is_ok())
         {
             self.0.progress.notify();
         }
