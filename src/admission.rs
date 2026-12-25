@@ -3828,6 +3828,7 @@ impl DeviceDriver {
                     wire::AuthMethod::Oauth => {
                         held.path == AdmissionPath::Relay && n.protocol.as_deref() == Some("h3")
                     }
+                    wire::AuthMethod::WebSession => false,
                     wire::AuthMethod::Mtls => {
                         let Some(caller) = n.caller_device_service_id else {
                             return false;
@@ -4999,7 +5000,7 @@ impl DeviceDriver {
                     let res = self.send_control_request(
                         b"PUT",
                         &path,
-                        &[],
+                        &[(b"tklink-web-peer", b"spki-v1")],
                         (!capabilities.is_empty()).then(|| {
                             serde_json::json!({"capabilities": capabilities})
                                 .to_string()
@@ -8231,7 +8232,7 @@ fn resolve_expected_origin_peer_spki(
     control_server_spki: Option<[u8; 32]>,
 ) -> std::result::Result<[u8; 32], &'static str> {
     match method {
-        wire::AuthMethod::Mtls => Ok(announced_spki),
+        wire::AuthMethod::Mtls | wire::AuthMethod::WebSession => Ok(announced_spki),
         wire::AuthMethod::Oauth => {
             let Some(control_spki) = control_server_spki else {
                 return Err("missing_control_server_spki");

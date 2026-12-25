@@ -798,6 +798,8 @@ pub enum ListenerKind {
 pub enum AuthMethod {
     /// Registered device or service TLS client certificate (mTLS).
     Mtls,
+    /// Web principal with a session-authorized, per-admission mTLS transport key.
+    WebSession,
     /// OAuth 2.1 delegated user access via the OAuth HTTP/3 gateway.
     Oauth,
 }
@@ -1656,6 +1658,11 @@ fn parse_known_notice(
                 if persistent {
                     let label = match auth_context.auth_method {
                         AuthMethod::Mtls => membership_id.clone(),
+                        AuthMethod::WebSession => {
+                            return Err(Error::Protocol(
+                                "a Web transport key requires a single admission".into(),
+                            ));
+                        }
                         AuthMethod::Oauth => {
                             let id = auth_context
                                 .http_membership_id
@@ -2283,6 +2290,16 @@ fn validate_auth_context_envelope(
         ));
     }
     match ctx.auth_method {
+        AuthMethod::WebSession => {
+            if ctx.oauth.is_some()
+                || ctx.subject_kind != SubjectKind::Principal
+                || ctx.principal_key.is_some()
+                || ctx.principal_id.as_deref() != Some(ctx.subject_id.as_str())
+                || ctx.user_id.as_deref().is_none_or(str::is_empty)
+            {
+                return Err(Error::Protocol("invalid Web principal admission".into()));
+            }
+        }
         AuthMethod::Mtls => {
             if ctx.oauth.is_some() {
                 return Err(Error::Protocol(
@@ -2420,11 +2437,14 @@ fn validate_subject_tlv_and_context(
         SubjectKind::Principal => {
             if session_mode != SessionMode::PeerE2e
                 || listener_kind != ListenerKind::PeerE2eQuic
-                || auth_context.auth_method != AuthMethod::Mtls
+                || !matches!(
+                    auth_context.auth_method,
+                    AuthMethod::Mtls | AuthMethod::WebSession
+                )
                 || peer.role != TransportPeerRole::Caller
             {
                 return Err(Error::Protocol(
-                    "principal subject_kind requires peer_e2e / peer_e2e_quic / mtls mode".into(),
+                    "principal subject requires peer QUIC with a pinned caller key".into(),
                 ));
             }
             let principal_id = caller
