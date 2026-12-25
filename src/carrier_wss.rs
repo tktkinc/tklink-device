@@ -540,11 +540,9 @@ pub(crate) fn connect(config: &ConnectConfig, io: &mut CarrierIo) -> Result<()> 
                 WsEvent::Text(_) if config.membership.is_some() => {
                     return Err(Error::Protocol("unexpected admission response".into()));
                 }
-                WsEvent::Text(text) => io.receive_control(
-                    STANDARD
-                        .decode(text)
-                        .map_err(|_| Error::Protocol("invalid base64 control datagram".into()))?,
-                )?,
+                WsEvent::Text(text) => {
+                    io.receive_control(crate::portable::decode_websocket_control(&text)?)?
+                }
                 WsEvent::Binary(pkt) => io.receive_peer(pkt)?,
                 WsEvent::Ping(payload) => writer.pong = Some(payload),
                 WsEvent::Pong(_) => {}
@@ -594,7 +592,7 @@ impl FrameWriter {
         let mut progress = false;
         if self.pending.is_none() {
             let msg = if let Some(p) = io.next_control() {
-                Some((1, STANDARD.encode(p).into_bytes()))
+                Some((1, crate::portable::websocket_control(&p)))
             } else if let Some(p) = self.pong.take() {
                 Some((10, p))
             } else {

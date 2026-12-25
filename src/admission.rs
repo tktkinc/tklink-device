@@ -12,6 +12,10 @@ use pending::AdmissionReply;
 pub use pending::{AdmissionRequest, AdmissionUpdate};
 mod reconnect;
 mod state;
+use crate::portable::{
+    LOCAL_CID_LEN, MAX_CONTROL_BODY, bootstrap_scid, buffer_control_events, control_scid,
+    device_cid, find_event_end, parse_sse_event,
+};
 use crate::udp::UdpLane;
 use crate::{
     carrier::{
@@ -64,82 +68,6 @@ const SSL_EARLY_DATA_ACCEPTED: u32 = 2;
 const INVITE_REDEEMED_HEADER: (&[u8], &[u8]) = (b"tklink-invite-redeemed", b"1");
 
 const WAKE_TOKEN: Token = Token(1);
-const LOCAL_CID_LEN: usize = 16;
-// The local control SCID is 16 bytes. Keep its prefix disjoint from the 17-byte
-// broker-minted device family so the shared socket can demux a short header unambiguously.
-/// Splits one server-sent event into its `event` name and joined `data`. `id:` lines repeat
-/// the notice's own seq and `:` lines are keepalive comments; both are skipped.
-fn parse_sse_event(event: &[u8]) -> (String, String) {
-    let text = String::from_utf8_lossy(event);
-    let mut name = String::new();
-    let mut data = String::new();
-    for line in text.lines() {
-        if let Some(value) = line.strip_prefix("event:") {
-            name = value.trim().to_owned();
-        } else if let Some(value) = line.strip_prefix("data:") {
-            data.push_str(value.strip_prefix(' ').unwrap_or(value));
-        }
-    }
-    (name, data)
-}
-
-/// Offset just past the first complete server-sent event (terminated by a blank line).
-fn find_event_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\n\n").map(|i| i + 2)
-}
-
-/// Appends bytes read from the control stream and moves every event they complete into
-/// `events`, so `body` only ever holds one unfinished event. A burst of small events can
-/// be far larger than the event size limit; only a single event may not be.
-fn buffer_control_events(
-    body: &mut Vec<u8>,
-    chunk: &[u8],
-    events: &mut Vec<Vec<u8>>,
-) -> Result<()> {
-    body.extend_from_slice(chunk);
-    while let Some(end) = find_event_end(body) {
-        events.push(body.drain(..end).collect());
-    }
-    if body.len() >= MAX_CONTROL_BODY {
-        return Err(Error::Protocol(
-            "control event exceeds the event size limit".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn control_scid() -> Result<[u8; LOCAL_CID_LEN]> {
-    let mut cid = random_bytes::<LOCAL_CID_LEN>()?;
-    if let Some(first) = cid.first_mut() {
-        *first &= 0x7f;
-    }
-    Ok(cid)
-}
-
-fn device_cid(device: Option<u32>) -> Result<SuppliedCid> {
-    let service = device.ok_or_else(|| Error::Protocol("missing device registration".into()))?;
-    let mut cid = Vec::with_capacity(17);
-    cid.push(0xe0);
-    cid.extend_from_slice(&service.to_be_bytes());
-    cid.extend_from_slice(&random_bytes::<12>()?);
-    Ok(SuppliedCid {
-        cid,
-        reset_token: u128::from_be_bytes(random_bytes::<16>()?),
-    })
-}
-
-// As an Initial SCID this identifies the caller and the device that should receive
-// its first packet. Once the origin uses it as a DCID it routes back to the caller.
-fn bootstrap_scid(caller: Option<u32>, origin: u32) -> Result<Vec<u8>> {
-    let caller = caller.ok_or_else(|| Error::Protocol("missing device registration".into()))?;
-    let mut cid = Vec::with_capacity(17);
-    cid.push(0xe1);
-    cid.extend_from_slice(&caller.to_be_bytes());
-    cid.extend_from_slice(&origin.to_be_bytes());
-    cid.extend_from_slice(&random_bytes::<8>()?);
-    Ok(cid)
-}
-
 fn unique_capabilities(values: &[&str]) -> Vec<String> {
     let mut seen = HashSet::new();
     values
@@ -151,7 +79,7 @@ fn unique_capabilities(values: &[&str]) -> Vec<String> {
 }
 
 const MAX_PENDING_UDP: usize = 512;
-const MAX_CONTROL_BODY: usize = 128 * 1024;
+
 const MAX_STREAMS_PER_SESSION: usize = 128;
 const MAX_CANCELLED_CACHE: usize = 1024;
 const CANCELLED_RETENTION: Duration = Duration::from_secs(600);

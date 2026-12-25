@@ -355,13 +355,7 @@ impl Session {
                     io.connected();
                 }
                 let Some(pkt) = io.next_control() else { break };
-                let size = u16::try_from(pkt.len())
-                    .map_err(|_| Error::Protocol("oversized WebTransport control record".into()))?;
-                if size == 0 {
-                    return Err(Error::Protocol("empty WebTransport control record".into()));
-                }
-                self.control_out.extend_from_slice(&size.to_be_bytes());
-                self.control_out.extend_from_slice(&pkt);
+                crate::portable::append_control_record(&mut self.control_out, &pkt)?;
             }
             match conn.stream_send(
                 CONTROL_STREAM,
@@ -433,25 +427,14 @@ impl Session {
                 Ok((_, true)) => {
                     return Err(Error::Closed("WebTransport control stream ended".into()));
                 }
-                Ok((n, false)) => self.control_in.extend_from_slice(prefix(&buf, n)?),
+                Ok((n, false)) => crate::portable::read_control_records(
+                    &mut self.control_in,
+                    prefix(&buf, n)?,
+                    |packet| io.receive_control(packet),
+                )?,
                 Err(quiche::Error::Done) => break,
                 Err(e) => return Err(Error::Quic(e.to_string())),
             }
-            let mut consumed = 0;
-            while let [hi, lo, rest @ ..] =
-                self.control_in.get(consumed..).ok_or_else(invalid_length)?
-            {
-                let size = u16::from_be_bytes([*hi, *lo]) as usize;
-                if size == 0 {
-                    return Err(Error::Protocol("empty WebTransport control record".into()));
-                }
-                let Some(packet) = rest.get(..size) else {
-                    break;
-                };
-                io.receive_control(packet.to_vec())?;
-                consumed += size + 2;
-            }
-            self.control_in.drain(..consumed);
         }
         Ok(())
     }

@@ -52,6 +52,7 @@ mod carrier_h3;
 mod carrier_wss;
 pub mod error;
 pub mod h3_server;
+mod portable;
 mod udp;
 
 pub mod stream;

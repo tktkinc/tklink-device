@@ -3,37 +3,15 @@ use crate::{DeviceConfig, Error, Result, TlsIdentity, TrustRoots, stream::lock_r
 use boring::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use mio::Waker;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     net::SocketAddr,
     sync::{Arc, Mutex, mpsc},
     thread,
     time::Duration,
 };
 
-/// Active transport to the devices broker. `Http3` uses native UDP.
-#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
-pub enum ControlTransport {
-    #[default]
-    Http3,
-    WebTransportH3,
-    WebTransportH2,
-    WebSocket,
-}
-/// `Auto` attempts native UDP, WebTransport/H3, WebTransport/H2, then WSS. Other variants pin the initial transport.
-#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
-pub enum TransportPreference {
-    #[default]
-    Auto,
-    Http3Only,
-    WebTransportH3Only,
-    WebTransportH2Only,
-    WebSocketOnly,
-}
-pub(crate) const FALLBACKS: [ControlTransport; 3] = [
-    ControlTransport::WebTransportH3,
-    ControlTransport::WebTransportH2,
-    ControlTransport::WebSocket,
-];
+pub(crate) use crate::portable::CARRIERS as FALLBACKS;
+pub use crate::portable::{ControlTransport, TransportPreference};
 impl TransportPreference {
     pub(crate) fn pinned_carrier(self) -> Option<ControlTransport> {
         match self {
@@ -115,49 +93,10 @@ pub(crate) enum CarrierLane {
     Control,
     Data,
 }
-pub(crate) const MAX_PACKET: usize = 1500;
-const CONTROL_CAP: usize = 128;
-const PEER_CAP: usize = 256;
-const PER_FLOW_CAP: usize = 16;
-#[derive(Default)]
-struct Outgoing {
-    control: VecDeque<Vec<u8>>,
-    peers: HashMap<u64, VecDeque<Vec<u8>>>,
-    ready: VecDeque<u64>,
-    peer_count: usize,
-}
-impl Outgoing {
-    fn push_peer(&mut self, flow: u64, bytes: &[u8]) -> bool {
-        if self.peer_count == PEER_CAP {
-            return false;
-        }
-        let queue = self.peers.entry(flow).or_default();
-        if queue.len() == PER_FLOW_CAP {
-            return false;
-        }
-        if queue.is_empty() {
-            self.ready.push_back(flow)
-        }
-        queue.push_back(bytes.to_vec());
-        self.peer_count += 1;
-        true
-    }
-    fn pop_peer(&mut self) -> Option<Vec<u8>> {
-        if !self.control.is_empty() {
-            return None;
-        }
-        let flow = self.ready.pop_front()?;
-        let q = self.peers.get_mut(&flow)?;
-        let p = q.pop_front()?;
-        self.peer_count -= 1;
-        if q.is_empty() {
-            self.peers.remove(&flow);
-        } else {
-            self.ready.push_back(flow);
-        }
-        Some(p)
-    }
-}
+pub(crate) use crate::portable::MAX_PACKET;
+#[cfg(test)]
+use crate::portable::PER_FLOW_CAP;
+use crate::portable::{CONTROL_CAP, Outgoing, PEER_CAP, validate_size};
 #[derive(Default)]
 struct State {
     tx: Outgoing,
@@ -255,15 +194,6 @@ impl CarrierIo {
     }
     pub fn is_closed(&self) -> bool {
         lock_recover(&self.state).closed
-    }
-}
-fn validate_size(len: usize) -> Result<()> {
-    if (1..=MAX_PACKET).contains(&len) {
-        Ok(())
-    } else {
-        Err(Error::Protocol(format!(
-            "invalid carrier datagram length {len}"
-        )))
     }
 }
 pub(crate) struct Carrier {
