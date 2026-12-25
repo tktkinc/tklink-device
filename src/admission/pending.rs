@@ -1,5 +1,10 @@
 //! A cancellable route request. Only one unread heartbeat and one final result
 //! can be queued, even if the caller leaves the request pending indefinitely.
+use std::{
+    sync::Mutex,
+    task::{Context, Poll, Waker as TaskWaker},
+};
+
 use super::{
     Admission, Arc, AtomicBool, Duration, Error, MAX_CONTROL_BODY, Ordering, Result, Waker, mpsc,
 };
@@ -7,6 +12,22 @@ use super::{
 struct Progress {
     unread: AtomicBool,
     cancelled: AtomicBool,
+    consumer: Mutex<Option<TaskWaker>>,
+}
+
+impl Progress {
+    fn take_consumer(&self) -> Option<TaskWaker> {
+        self.consumer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn notify(&self) {
+        if let Some(wake) = self.take_consumer() {
+            wake.wake();
+        }
+    }
 }
 
 /// One update from a pending membership route request.
@@ -26,19 +47,29 @@ pub struct AdmissionRequest {
 }
 
 #[derive(Clone)]
-pub(super) struct AdmissionReply {
-    tx: mpsc::SyncSender<Result<AdmissionUpdate>>,
+pub(super) struct AdmissionReply(Arc<ReplySender>);
+
+struct ReplySender {
+    tx: Option<mpsc::SyncSender<Result<AdmissionUpdate>>>,
     progress: Arc<Progress>,
+}
+
+impl Drop for ReplySender {
+    fn drop(&mut self) {
+        // Publish disconnection before waking the consumer.
+        drop(self.tx.take());
+        self.progress.notify();
+    }
 }
 
 impl AdmissionRequest {
     pub(super) fn new(wake: Arc<Waker>) -> (Self, AdmissionReply) {
         let (tx, rx) = mpsc::sync_channel(2);
         let progress = Arc::new(Progress::default());
-        let reply = AdmissionReply {
-            tx,
+        let reply = AdmissionReply(Arc::new(ReplySender {
+            tx: Some(tx),
             progress: progress.clone(),
-        };
+        }));
         (Self { rx, progress, wake }, reply)
     }
 
@@ -62,6 +93,38 @@ impl AdmissionRequest {
         }
     }
 
+    /// Take the next update or register the caller's waker for progress,
+    /// completion, or stream closure. A pending request remains cancellable
+    /// by dropping it or calling [Self::cancel].
+    pub fn poll_update(&mut self, cx: &mut Context<'_>) -> Poll<Result<AdmissionUpdate>> {
+        let next_waker = cx.waker().clone();
+        let mut consumer = self
+            .progress
+            .consumer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let result = match self.rx.try_recv() {
+            Ok(result) => {
+                if matches!(result, Ok(AdmissionUpdate::Waiting)) {
+                    self.progress.unread.store(false, Ordering::Release);
+                }
+                Poll::Ready(result)
+            }
+            Err(mpsc::TryRecvError::Empty) => Poll::Pending,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Poll::Ready(Err(Error::Closed("admission stream ended".into())))
+            }
+        };
+        let previous = if result.is_pending() {
+            consumer.replace(next_waker)
+        } else {
+            consumer.take()
+        };
+        drop(consumer);
+        drop(previous);
+        result
+    }
+
     /// Wait until admission succeeds or the broker or connection returns an error.
     pub fn wait(self) -> Result<Admission> {
         for result in &self.rx {
@@ -77,19 +140,31 @@ impl Drop for AdmissionRequest {
     fn drop(&mut self) {
         // Mark cancellation before waking the I/O loop.
         self.progress.cancelled.store(true, Ordering::Release);
+        drop(self.progress.take_consumer());
         let _ = self.wake.wake();
     }
 }
 
 impl AdmissionReply {
     pub(super) fn cancelled(&self) -> bool {
-        self.progress.cancelled.load(Ordering::Acquire)
+        self.0.progress.cancelled.load(Ordering::Acquire)
     }
 
     pub(super) fn send(&self, result: Result<Admission>) {
-        let _ = self
+        self.send_update(result.map(|a| AdmissionUpdate::Admitted(Box::new(a))));
+    }
+
+    fn send_update(&self, update: Result<AdmissionUpdate>) {
+        if self
+            .0
             .tx
-            .try_send(result.map(|a| AdmissionUpdate::Admitted(Box::new(a))));
+            .as_ref()
+            .expect("live admission sender")
+            .try_send(update)
+            .is_ok()
+        {
+            self.0.progress.notify();
+        }
     }
 
     // Consume whole heartbeat lines. Keep only the partial line or final
@@ -105,8 +180,8 @@ impl AdmissionReply {
                     serde_json::from_slice(body).map_err(|e| Error::Protocol(e.to_string()))?;
                 match record.get("status").and_then(|s| s.as_str()) {
                     Some("waiting") => {
-                        if !self.progress.unread.swap(true, Ordering::AcqRel) {
-                            let _ = self.tx.try_send(Ok(AdmissionUpdate::Waiting));
+                        if !self.0.progress.unread.swap(true, Ordering::AcqRel) {
+                            self.send_update(Ok(AdmissionUpdate::Waiting));
                         }
                         body.clear();
                     }
@@ -187,6 +262,75 @@ pub(super) fn final_record(body: &[u8]) -> Result<Vec<u8>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::{sync::atomic::AtomicUsize, task::Wake};
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn poll_update_wakes_for_heartbeat_and_final_result() {
+        let (mut request, reply) = channel();
+        let count = Arc::new(WakeCount::default());
+        let waker = TaskWaker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(request.poll_update(&mut cx).is_pending());
+        reply
+            .buffer(&mut vec![], b"{\"status\":\"waiting\"}\n")
+            .unwrap();
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            request.poll_update(&mut cx),
+            Poll::Ready(Ok(AdmissionUpdate::Waiting))
+        ));
+        assert!(request.poll_update(&mut cx).is_pending());
+        reply.send(Err(Error::Closed("finished".into())));
+        assert_eq!(count.0.load(Ordering::Relaxed), 2);
+        assert!(
+            matches!(request.poll_update(&mut cx), Poll::Ready(Err(Error::Closed(message))) if message == "finished")
+        );
+    }
+
+    #[test]
+    fn poll_update_wakes_when_last_producer_drops() {
+        let (mut request, reply) = channel();
+        let last = reply.clone();
+        let count = Arc::new(WakeCount::default());
+        let waker = TaskWaker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(request.poll_update(&mut cx).is_pending());
+        drop(reply);
+        assert_eq!(count.0.load(Ordering::Relaxed), 0);
+        drop(last);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            request.poll_update(&mut cx),
+            Poll::Ready(Err(Error::Closed(_)))
+        ));
+    }
+
+    #[test]
+    fn dropping_pending_request_releases_its_waker() {
+        let (mut request, reply) = channel();
+        let count = Arc::new(WakeCount::default());
+        let task = Arc::downgrade(&count);
+        let waker = TaskWaker::from(count);
+        assert!(
+            request
+                .poll_update(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(waker);
+        assert!(task.upgrade().is_some());
+        request.cancel();
+        assert!(reply.cancelled());
+        assert!(task.upgrade().is_none());
+    }
 
     #[test]
     fn constrained_requests_require_broker_acknowledgement() {
